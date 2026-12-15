@@ -1,0 +1,70 @@
+[package]
+name = "laravel-shop"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+description = "An online shop for Laravel Rust apps: one provider for the store crates, and checkout through Stripe Checkout with Stripe Tax, its webhook and refunds."
+license = "MIT"
+readme = "README.md"
+repository = "https://github.com/riseno/laravel-shop"
+homepage = "https://packages.atomesh.io/packages/laravel-shop"
+keywords = ["laravel", "shop", "stripe", "checkout", "ecommerce"]
+categories = ["web-programming", "database"]
+exclude = [".env", "*.sqlite*"]
+publish = false
+
+[package.metadata.docs.rs]
+# Models need a database driver to build.
+features = ["invoices", "rewards", "organization", "laravel/database-sqlite"]
+
+[features]
+default = ["stripe"]
+# Stripe Checkout with Stripe Tax, its signed webhook and refunds. Without it, only the fake
+# gateway and the app's own.
+stripe = ["laravel-currency/stripe", "dep:hex", "dep:hmac", "dep:sha2"]
+# A laravel-invoices invoice when an order is paid, and a credit note for each refund.
+invoices = ["dep:laravel-invoices"]
+# laravel-rewards points for a paid order, taken back on a refund.
+rewards = ["dep:laravel-rewards"]
+# laravel-organization: every table is scoped to the current organization, with its guard.
+organization = [
+    "dep:laravel-organization",
+    "laravel-orders/organization",
+    "laravel-cart/organization",
+    "laravel-inventory/organization",
+    "laravel-discount/organization",
+    "laravel-shipping-calculator/organization",
+    "laravel-invoices?/organization",
+    "laravel-rewards?/organization",
+]
+
+[dependencies]
+laravel = { package = "laravel-rust", version = "=0.3.0", default-features = false, features = ["database"] }
+# `PaymentGateway` is a trait object, which `async fn` in traits can't be yet.
+async-trait = "0.1"
+# The store crates the shop glues together.
+laravel-cart = { version = "0.1", features = ["inventory", "discount", "shipping"] }
+laravel-currency = "0.1"
+laravel-discount = "0.1"
+laravel-inventory = "0.1"
+laravel-orders = { version = "0.1", features = ["cart", "inventory", "discount", "shipping"] }
+laravel-shipping-calculator = "0.1"
+# Without the PDF renderer, which an app turns on in its own laravel-invoices dependency.
+laravel-invoices = { version = "0.1.2", default-features = false, optional = true }
+laravel-organization = { version = "0.2", optional = true }
+laravel-rewards = { version = "0.1", optional = true }
+# The rest are already in laravel-rust's dependency tree. `hmac` and `sha2` check Stripe's
+# webhook signatures.
+hex = { version = "0.4", optional = true }
+hmac = { version = "0.13", optional = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = { version = "0.11", optional = true }
+thiserror = "2"
+tracing = "0.1"
+
+[dev-dependencies]
+laravel = { package = "laravel-rust", version = "=0.3.0", default-features = false, features = ["database-sqlite"] }
+# `order.expire_now()`, for the tests of a late payment.
+laravel-orders = { version = "0.1", features = ["testing"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
