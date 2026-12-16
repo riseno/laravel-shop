@@ -6,20 +6,6 @@ laravel-cart and laravel-orders. A cart checks out through Stripe Checkout with 
 its signed webhook marks the order paid once, on any number of servers. Refunds go back through
 Stripe and are recorded on the order.
 
-**Pass 1 is in progress.** This version has:
-
-- the provider and its settings;
-- the tables;
-- the `PaymentGateway` trait and `FakeGateway`;
-- the webhook's signature check and its once-only storage;
-- the errors and the events.
-
-The rest has its signatures, but calling it panics with `todo!` until its step lands:
-
-- checkout, resume and cancel (step 2);
-- settling payments, the return pages, refunds and `StripeEvent` (step 3);
-- invoices and rewards (step 4).
-
 ## At a glance
 
 ```toml
@@ -84,8 +70,8 @@ SHOP_SUCCESS_URL=/orders/thanks    # where a paid customer lands, with ?order={i
 SHOP_CANCEL_URL=/checkout          # where a customer who left Stripe lands, with ?order={id}
 ```
 
-Then run `laravel migrate`. The shop keeps `shop_payments`, `shop_refunds` and `shop_webhooks`,
-beside the store crates' own tables.
+Then run `laravel migrate`. The shop keeps `shop_payments`, `shop_refunds`, `shop_webhooks` and
+`shop_outbox`, beside the store crates' own tables.
 
 - `ShopServiceProvider` registers each store crate in turn: organization, inventory, discount,
   shipping, cart, orders, invoices, rewards. Don't add their providers yourself.
@@ -127,11 +113,20 @@ async fn checkout() -> laravel::Result<ShopCheckout> {
 - A customer back from Stripe's cancel link finds the order still pending.
   - `Shop::resume(&order)` gives the same URL, or a new session after the first one expired.
   - `Shop::cancel(&mut order)` closes the session, then cancels the order.
+- `Shop::resume(&order)` also opens the first session of an order placed with laravel-orders'
+  `Order::place`, such as one with a billing address, which a cart can't give.
 
 ## The webhook
 
+```sh
+# Forwards your test account's events to the app, and prints the whsec_.. to use locally
+stripe listen --forward-to localhost:8000/shop/stripe/webhook \
+  --events checkout.session.completed,checkout.session.async_payment_succeeded,checkout.session.expired,charge.refunded,refund.failed
+```
+
 Stripe posts to `POST /shop/stripe/webhook`. There's nothing to write: the route is outside the
-`web` group, so it has no CSRF check and no session.
+`web` group, so it has no CSRF check and no session. In development, give the secret the Stripe
+CLI prints as `STRIPE_WEBHOOK_SECRET`.
 
 - An event whose `Stripe-Signature` is missing, bad or older than `STRIPE_WEBHOOK_TOLERANCE` is
   refused with `400` before anything is read.
@@ -162,7 +157,8 @@ Shop::refund(&mut order).all().await?;                                // all tha
   laravel-orders' `refund`. Each refund carries its share of the tax, and the last one carries
   the rest, so the refunds add up to what was paid.
 - A refund never goes over what was paid, even when two run at once on two servers. One over is
-  laravel-orders' `RefundTooLarge`, with what's left, tax included.
+  laravel-orders' `RefundTooLarge`, with what's left, tax included. `.all()` with nothing left is
+  laravel-orders' `Invalid`.
 - When the gateway can't be reached, the refund is recorded as `Pending`, and `shop:sweep`
   sends it again. When the money doesn't reach the customer, `RefundFailed` fires.
 - A refund made in Stripe's dashboard is recorded on the order too, as a `Dashboard` refund.
@@ -180,6 +176,10 @@ open, or the webhook was slow. The order stays as it is, the `ShopPayment` is `L
 - With `refund`, the payment goes back in full through the gateway, once.
 - With `keep`, the app decides: ship the order another way, or refund it in Stripe's dashboard,
   which the shop then records.
+- `OrderPaidLate` and `RefundFailed` go through the shop's outbox: written with the change, then
+  dispatched by the `shop:outbox` tick, every second on every server, or by `shop:sweep`. A crash
+  can deliver one twice with the same `id`, so a listener that mustn't run twice gives it to
+  laravel-orders' `Inbox::once`.
 
 ```rust,no_run
 use laravel::event::{Event, listener};
@@ -326,10 +326,18 @@ let shop = ShopServiceProvider::new().rewards::<User>("purchase", rewards);
   customer resumes the order instead.
 - **The order's `total` and `refunded` are before tax**: read what the customer paid from
   `ShopPayment`.
+- **A refund made with laravel-orders' `order.refund(..)` skips the shop**: it's recorded on the
+  order but never sent to the gateway, so the customer gets nothing back. Refund with
+  `Shop::refund`.
+- **A dashboard refund made while a shop refund is `Pending`** comes to the right totals, but it
+  can be recorded as two `Dashboard` refunds, the first short by what was pending.
 
 ## Testing the crate
 
-`cargo test --all-features --features laravel/database-sqlite` runs everything on SQLite.
+```sh
+cargo test --all-features --features laravel/database-sqlite   # everything, on SQLite
+```
+
 [docs/api.md](docs/api.md#testing-the-crate) says how to run it on PostgreSQL and MySQL, as CI
 does.
 

@@ -77,5 +77,23 @@ pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
             table.unique(["gateway", "event_id"]);
             table.index(["processed_at", "created_at"]);
         })
+        .await?;
+
+    // The shop's events, written in the transaction that made the change and published after it
+    // under a lease, as laravel-orders' outbox is, so a crash between the commit and the dispatch
+    // still delivers them. No `organization_id`: the event names its own.
+    tx.schema()
+        .create("shop_outbox", |table| {
+            table.id();
+            table.string("event_id").length(26).unique();
+            table.string("name").length(64);
+            table.long_text("payload");
+            table.big_integer("attempts").default(0);
+            table.timestamp("locked_until").nullable();
+            table.timestamp("published_at").nullable();
+            table.text("last_error").nullable();
+            table.timestamp("created_at").nullable();
+            table.index(["published_at", "id"]);
+        })
         .await
 }

@@ -3,38 +3,16 @@
 
 mod common;
 
-use common::usd;
-use laravel::db::{self, col, values};
+use common::{JustPaid, from_now, rows, session_id, shirts};
+use laravel::db::values;
 use laravel::testing::prelude::*;
-use laravel::time::{SignedDuration, Timestamp};
-use laravel_cart::{Cart, Item};
-use laravel_orders::{Order, Outbox, Payment};
+use laravel::time::Timestamp;
+use laravel_orders::{Order, Outbox};
 use laravel_shop::prelude::*;
-use laravel_shop::{CheckoutRequest, GatewaySession};
-
-/// User `user`'s cart, with two shirts in it.
-async fn shirts(user: i64) -> Cart {
-    let mut cart = Cart::for_user(user).await.unwrap();
-    cart.add(&Item::new("SHIRT", "Shirt", usd("19.00")), 2)
-        .await
-        .unwrap();
-    cart
-}
-
-/// `seconds` from now, by the app's clock.
-fn from_now(seconds: i64) -> Timestamp {
-    laravel::now().timestamp() + SignedDuration::from_secs(seconds)
-}
 
 fn assert_about(at: Timestamp, seconds: i64) {
     let off = at.as_second() - from_now(seconds).as_second();
     assert!(off.abs() <= 30, "{at} is {off}s off {seconds}s from now");
-}
-
-/// The order's rows of `table`, by its `key` column.
-fn rows(table: &str, key: &str, order: &Order) -> db::Builder {
-    db::table(table)
-        .filter(col(key).eq(order.id) & col("organization_id").eq(order.organization_id))
 }
 
 /// How many orders and payments the order's organization has. The database assertions can't
@@ -212,11 +190,9 @@ async fn resumes_the_open_session_or_opens_a_new_one_once_it_closed() {
 async fn resume_refuses_an_order_paid_cancelled_or_past_its_time_to_pay() {
     let shop = common::cluster(1).await;
     shop.on(0, async || {
-        let mut paid = Shop::checkout(&shirts(1).await).await.unwrap().order;
-        paid.mark_paid(Payment::new("fake", "pi_1", paid.total))
-            .await
-            .unwrap();
-        assert_invalid(&Shop::resume(&paid).await.unwrap_err());
+        let paid = common::checkout(1).await;
+        shop.gateway.pay(&session_id(&paid)).await.unwrap();
+        assert_invalid(&Shop::resume(&paid.order).await.unwrap_err());
 
         let mut cancelled = Shop::checkout(&shirts(2).await).await.unwrap().order;
         cancelled.cancel().await.unwrap();
@@ -246,10 +222,9 @@ async fn cancelling_an_unpaid_order_closes_its_session_first() {
             [checkout.payment.session_id.unwrap()]
         );
 
-        let mut paid = Shop::checkout(&shirts(2).await).await.unwrap().order;
-        paid.mark_paid(Payment::new("fake", "pi_1", paid.total))
-            .await
-            .unwrap();
+        let paid = common::checkout(2).await;
+        shop.gateway.pay(&session_id(&paid)).await.unwrap();
+        let mut paid = common::reload(&paid.order).await;
         assert_invalid(&Shop::cancel(&mut paid).await.unwrap_err());
         assert!(
             !Order::find_by_number(&paid.number)
@@ -259,45 +234,15 @@ async fn cancelling_an_unpaid_order_closes_its_session_first() {
         );
         assert_eq!(shop.gateway.expired().len(), 1);
         assert_eq!(latest(&cancelled).await, ShopPaymentStatus::Expired);
-        assert_eq!(latest(&paid).await, ShopPaymentStatus::Open);
+        assert_eq!(latest(&paid).await, ShopPaymentStatus::Paid);
     })
     .await;
 }
 
-/// The fake gateway, with every session just paid: closing one fails as Stripe's does.
-struct Paid(FakeGateway);
-
-#[laravel_shop::async_trait]
-impl PaymentGateway for Paid {
-    fn name(&self) -> &str {
-        self.0.name()
-    }
-
-    async fn create_checkout(&self, request: &CheckoutRequest) -> laravel::Result<GatewaySession> {
-        self.0.create_checkout(request).await
-    }
-
-    async fn retrieve_checkout(&self, session_id: &str) -> laravel::Result<Option<PaymentEvent>> {
-        self.0.retrieve_checkout(session_id).await
-    }
-
-    async fn expire_checkout(&self, _: &str) -> laravel::Result<()> {
-        Err(Error::SessionPaid.into())
-    }
-
-    async fn refund(
-        &self,
-        payment: &ShopPayment,
-        amount: &Money,
-        idempotency_key: &str,
-    ) -> laravel::Result<String> {
-        self.0.refund(payment, amount, idempotency_key).await
-    }
-}
-
 #[tokio::test]
 async fn an_order_whose_session_was_just_paid_isnt_cancelled() {
-    let shop = common::cluster_of(1, |provider| provider.gateway(Paid(FakeGateway::new()))).await;
+    let shop =
+        common::cluster_of(1, |provider| provider.gateway(JustPaid(FakeGateway::new()))).await;
     shop.on(0, async || {
         let mut order = Shop::checkout(&shirts(1).await).await.unwrap().order;
         let refused = Shop::cancel(&mut order).await.unwrap_err();
@@ -340,36 +285,25 @@ async fn an_order_laravel_orders_expires_has_its_session_closed() {
 
 #[tokio::test]
 async fn a_session_closes_with_its_order_within_the_times_stripe_allows() {
+    // laravel-orders' 30 minutes, raised to Stripe's soonest and the wait for a session.
     let shop = common::cluster(1).await;
     shop.on(0, async || {
-        // laravel-orders' 30 minutes, raised to Stripe's soonest and the wait for a session.
-        let checkout = Shop::checkout(&shirts(1).await).await.unwrap();
+        let checkout = common::checkout(1).await;
         assert_about(checkout.payment.expires_at, 32 * 60);
         assert_eq!(
             shop.gateway.sessions()[0].expires_at,
             checkout.payment.expires_at
         );
-
-        let order = checkout.order;
-        let day = 24 * 60 * 60 - 60;
-        for (pay_within, closes) in [
-            (Some(2 * 60 * 60), 2 * 60 * 60),
-            (Some(2 * 24 * 60 * 60), day),
-            (None, day),
-        ] {
-            rows("orders", "id", &order)
-                .update(values! { expires_at: pay_within.map(from_now) })
-                .await
-                .unwrap();
-            rows("shop_payments", "order_id", &order)
-                .update(values! { expires_at: from_now(-60) })
-                .await
-                .unwrap();
-            assert_about(
-                Shop::resume(&order).await.unwrap().payment.expires_at,
-                closes,
-            );
-        }
     })
     .await;
+
+    // Two hours, two days, and never, which Stripe's day caps.
+    let day = 24 * 60 * 60 - 60;
+    for (pay_within, closes) in [("120", 2 * 60 * 60), ("2880", day), ("0", day)] {
+        let shop = common::cluster_with_env(1, &[("ORDERS_PAY_WITHIN_MINUTES", pay_within)]).await;
+        shop.on(0, async || {
+            assert_about(common::checkout(1).await.payment.expires_at, closes)
+        })
+        .await;
+    }
 }

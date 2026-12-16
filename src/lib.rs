@@ -30,7 +30,8 @@ pub use service_provider::{LatePayments, ShopConfig, ShopServiceProvider};
 
 /// What most code needs: `use laravel_shop::prelude::*;`, with laravel-currency's `Money` and
 /// `Currency` and Laravel's `ToSpan`, as in `2.hours()`, beside the package's own. It sits beside
-/// laravel-orders' and laravel-cart's preludes without a clash.
+/// laravel-orders' and laravel-cart's preludes; each has an `Error` of its own, so with them all in
+/// scope, name it by its crate, as `laravel_shop::Error`.
 pub mod prelude {
     pub use crate::{
         Error, FakeGateway, LatePayments, PaymentEvent, PaymentGateway, Shop, ShopCheckout,

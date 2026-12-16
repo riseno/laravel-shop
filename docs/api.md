@@ -3,9 +3,6 @@
 The [README](../README.md) is the guide; this is the lookup. Every item here has a doc comment with
 an example: `cargo doc --open --all-features --features laravel/database-sqlite`.
 
-Pass 1 is being built in steps. An item marked _step N_ has its signature and docs, and its body
-panics with `todo!` until step N lands.
-
 - [The prelude](#the-prelude)
 - [Setup](#setup)
 - [Settings](#settings)
@@ -27,8 +24,11 @@ panics with `todo!` until step N lands.
 `ShopRefund`, `ShopRefundKind`, `ShopRefundStatus`, `ShopServiceProvider`, `ShopConfig`,
 `LatePayments`, `PaymentGateway`, `PaymentEvent`, `FakeGateway`, `Error`, the `ShopError` checks,
 Laravel's `ToSpan` (`2.hours()`), and laravel-currency's `Currency` and `Money`. The events,
-`CheckoutRequest`, `GatewaySession`, `FakeSession`, `FakeRefund`, `sign_stripe_webhook` and the
-re-exported `async_trait` are at the crate's root, and the test helpers are in `testing`.
+the `Pending*` builders, `CheckoutRequest`, `GatewaySession`, `GatewayTax`, `FakeSession`,
+`FakeRefund`, `sign_stripe_webhook` and the re-exported `async_trait` are at the crate's root, and
+the test helpers are in `testing`. laravel-orders' and laravel-cart's preludes each have an
+`Error` of their own too, so with them all in scope, name it by its crate, as
+`laravel_shop::Error`.
 
 ## Setup
 
@@ -46,9 +46,12 @@ ShopServiceProvider::new()                         // every store crate, the rou
   invoices and rewards, in that order. An app adds none of their providers itself.
 - The gateway is the one given, else Stripe when `STRIPE_SECRET` is set, else a `FakeGateway`.
 - `shop:sweep` is scheduled every minute, so the app needs the scheduler's cron entry. It handles
-  up to 100 webhooks that failed or whose server stopped, then sends the refunds the gateway
-  hasn't taken. Each row is leased for 60 seconds, and a failure waits 30 seconds, doubling up to
-  32 minutes.
+  up to 100 webhooks that failed or whose server stopped, sends the refunds the gateway hasn't
+  taken, then publishes the shop's events. Each row is leased for 60 seconds, and a failure waits
+  30 seconds, doubling up to 32 minutes. It prints "Handled 2 webhooks, sent 1 refunds and
+  published 3 events.", and warns when webhooks failed.
+- The `shop:outbox` tick publishes the shop's events every second, in the server, each
+  `queue:work` worker and each command run with ticks.
 - Each crate an app names is a direct dependency at the shop's version, so there's one of each:
 
   | Crate | Line | For |
@@ -100,8 +103,8 @@ Application::configure().with_config(|config, _env| {     // src/app.rs, over th
 | Route | What it does |
 | --- | --- |
 | `POST /shop/stripe/webhook` | Stripe's events, outside the `web` group (`stripe`) |
-| `GET /shop/checkout/success?session_id={CHECKOUT_SESSION_ID}` | Settles the session from Stripe, then redirects to `SHOP_SUCCESS_URL` _step 3_ |
-| `GET /shop/checkout/cancel?order={id}` | Redirects to `SHOP_CANCEL_URL`, leaving the order pending _step 3_ |
+| `GET /shop/checkout/success?session_id={CHECKOUT_SESSION_ID}` | Settles the session from Stripe, then redirects to `SHOP_SUCCESS_URL` |
+| `GET /shop/checkout/cancel?order={id}` | Redirects to `SHOP_CANCEL_URL`, leaving the order pending |
 | `GET /shop/fake-checkout/{session}` | The fake's checkout page, outside production with the shop's own fake |
 | `POST /shop/fake-checkout/{session}/pay` | Pays the session, then redirects to its success URL |
 | `POST /shop/fake-checkout/{session}/cancel` | Redirects to its cancel URL, leaving the session open |
@@ -114,10 +117,10 @@ Application::configure().with_config(|config, _env| {     // src/app.rs, over th
 ## Checkout
 
 ```rust,ignore
-Shop::checkout(&cart).await -> ShopCheckout            // step 2: place the order, open its session
+Shop::checkout(&cart).await -> ShopCheckout            // place the order, open its session
     .email("ada@example.com")                          // the customer's, on the session and the order
-Shop::resume(&order).await -> ShopCheckout             // step 2: the open session, or a new one after it expired
-Shop::cancel(&mut order).await -> Order                // step 2: close the session, then cancel the order
+Shop::resume(&order).await -> ShopCheckout             // the open session, or a new one after it expired
+Shop::cancel(&mut order).await -> Order                // close the session, then cancel the order
     .because("Changed my mind")                        // the order's history
 ```
 
@@ -129,13 +132,15 @@ Shop::cancel(&mut order).await -> Order                // step 2: close the sess
 
 - `checkout` places the order with laravel-orders, then opens one session for it. A cart already
   checked out gives the same order and session.
-- `resume` refuses with `Invalid` an order that's paid, cancelled or expired.
+- `resume` opens the first session of an order placed with laravel-orders' `Order::place`. It
+  refuses a paid order with `Invalid`, one cancelled or past its time to pay with laravel-orders'
+  `Cancelled`, and fails with `Gateway` when the session can't be opened.
 - `cancel` refuses with `SessionPaid` an order whose session was paid while it was being closed.
 
 ## Refunds
 
 ```rust,ignore
-Shop::refund(&mut order).await -> ShopRefund           // step 3
+Shop::refund(&mut order).await -> ShopRefund
     .line(line, quantity)                              // its price and tax; again for more lines
     .amount(Money)                                     // or an amount, tax included
     .all()                                             // or all that's left
@@ -147,7 +152,8 @@ Shop::refund(&mut order).await -> ShopRefund           // step 3
   in one transaction with its `ShopRefund`. It's sent to the gateway after the commit, with the
   refund's idempotency key.
 - The payment's row lock keeps the refunds under what was paid. One over is laravel-orders'
-  `RefundTooLarge`.
+  `RefundTooLarge { refundable }`, tax included, and `.all()` with nothing left is laravel-orders'
+  `Invalid`.
 
 ## Payments and refunds
 
@@ -190,6 +196,7 @@ impl PaymentGateway for MyGateway {
     async fn retrieve_checkout(&self, session_id: &str) -> Result<Option<PaymentEvent>>;   // None while open
     async fn expire_checkout(&self, session_id: &str) -> Result<()>;               // Error::SessionPaid if paid
     async fn refund(&self, payment: &ShopPayment, amount: &Money, idempotency_key: &str) -> Result<String>;
+    async fn taxes(&self, session_id: &str) -> Result<Vec<GatewayTax>>;            // default: none
 }
 ```
 
@@ -208,7 +215,9 @@ impl PaymentGateway for MyGateway {
 | `expires_at: Timestamp` | When the order's time to pay runs out |
 | `email: Option<String>` | |
 
-`GatewaySession` is the session's `id` and `url`.
+`GatewaySession` is the session's `id` and `url`. `GatewayTax::new(name, percent, amount)` is a
+tax a paid session charged, such as `("VAT", "20", ..)`. Invoices name the taxes when they add up
+to the payment's tax, and show one `Tax` at the rate it comes to otherwise.
 
 | `PaymentEvent` | |
 | --- | --- |
@@ -232,9 +241,10 @@ fake.sessions() -> Vec<FakeSession>             // one for each idempotency key
 fake.refunds() -> Vec<FakeRefund>               // one for each idempotency key
 fake.expired() -> Vec<String>                   // the sessions closed
 fake.fail(true)                                 // every call fails with Error::Gateway until fail(false)
+fake.tax(session_id, vec![GatewayTax])          // the taxes `taxes` names for a session
 ```
 
-- It adds no tax, and its sessions' URLs are its own checkout page.
+- It charges no tax, and its sessions' URLs are its own checkout page.
 - It keeps them in memory, so it forgets them when the server restarts.
 - `pay` refuses with `Gateway` a session it doesn't have or that's expired. It also fails with
   the webhook's error, which `shop:sweep` tries again.
@@ -244,25 +254,27 @@ fake.fail(true)                                 // every call fails with Error::
 
 ## Events
 
-Each is a Laravel event, dispatched after the change is committed. laravel-orders' events come
-as they do without the shop: `OrderPlaced`, `OrderPaid`, `OrderRefunded`, `OrderCancelled` and
-the rest.
+Each is a Laravel event, written to the `shop_outbox` in the change's transaction and published
+by the `shop:outbox` tick or `shop:sweep`. Delivery is at least once: a crash between dispatching
+and marking it published delivers it again, with the same `id`, a ULID, to give to
+laravel-orders' `Inbox::once`. laravel-orders' events come as they do without the shop:
+`OrderPlaced`, `OrderPaid`, `OrderRefunded`, `OrderCancelled` and the rest.
 
 | Event | Fields | When |
 | --- | --- | --- |
-| `OrderPaidLate` | `order_id`, `organization_id`, `payment_id` (the `ShopPayment`), `amount`, `refund_id: Option<i64>` (the `ShopRefund`, with `SHOP_LATE_PAYMENTS=refund`) | A session was paid after its order expired or was cancelled _step 3_ |
-| `RefundFailed` | `order_id`, `organization_id`, `refund_id` (the `ShopRefund`), `reason` | The gateway couldn't send a refund's money _step 3_ |
+| `OrderPaidLate` | `id`, `order_id`, `organization_id`, `payment_id` (the `ShopPayment`), `amount`, `refund_id: Option<i64>` (the `ShopRefund`, with `SHOP_LATE_PAYMENTS=refund`) | A session was paid after its order expired or was cancelled |
+| `RefundFailed` | `id`, `order_id`, `organization_id`, `refund_id` (the `ShopRefund`), `reason` | The gateway couldn't send a refund's money |
 
 ## Testing your app
 
 ```rust,ignore
 payment.assert_paid()                            // panics unless Paid
 payment.assert_refunded(Money)                   // panics unless `refunded` is it
-app.stripe_webhook(StripeEvent::paid(&checkout)).await   // step 3: a signed event (testing::SendsStripeWebhooks)
-StripeEvent::expired(&checkout)                  // step 3
-StripeEvent::refunded(&checkout, Money)          // step 3: charge.refunded, its refunds coming to it
-StripeEvent::refund_failed(&refund)              // step 3
-    .tax(Money)                                  // step 3: the tax Stripe charged, on `paid`
+app.stripe_webhook(StripeEvent::paid(&checkout)).await   // a signed event (testing::SendsStripeWebhooks)
+StripeEvent::expired(&checkout)
+StripeEvent::refunded(&checkout, Money)          // charge.refunded, its refunds coming to it
+StripeEvent::refund_failed(&refund)
+    .tax(Money)                                  // the tax Stripe charged, on `paid`
 sign_stripe_webhook(body, secret, timestamp) -> String   // a Stripe-Signature, for a recorded event
 ```
 
@@ -302,9 +314,11 @@ defaulting to 0, and laravel-organization's guard scopes it.
 | `shop_payments` | `organization_id`, `order_id` cascading, `gateway` string(64), `session_id` string(191) nullable, `url` text nullable, `attempt`, `status` string(32), `payment_id` string(191) nullable, `email` nullable, `total`, `tax`, `refunded`, `tax_refunded` money, `expires_at`, `paid_at`, timestamps | `(organization_id, order_id, attempt)`, `session_id`; indexed `payment_id` |
 | `shop_refunds` | `organization_id`, `order_id`, `shop_payment_id` cascading, `order_refund_id` nullable, `kind`, `status` string(32), `amount`, `tax` money, `gateway_refund_id` string(191) nullable, `attempts`, `last_error`, `locked_until`, timestamps | indexed `(status, locked_until)`, `gateway_refund_id` |
 | `shop_webhooks` | `gateway` string(64), `event_id` string(191), `type` string(64), `payload` long text, `attempts`, `locked_until`, `processed_at`, `last_error`, `created_at`; no `organization_id`, as a webhook comes outside any | `(gateway, event_id)`; indexed `(processed_at, created_at)` |
+| `shop_outbox` | `event_id` string(26), `name` string(64), `payload` long text, `attempts`, `locked_until`, `published_at`, `last_error`, `created_at`; no `organization_id`, as the event carries its own | `event_id`; indexed `(published_at, id)` |
 
 With `invoices`, laravel-invoices names each document's source: `("shop_orders", order_id)` for
-an invoice and `("shop_refunds", refund_id)` for a credit note, one of each _step 4_.
+an invoice and `("shop_refunds", id)` of the `ShopRefund` for a credit note. Each is made once. A
+refund made without the shop, with laravel-orders' `order.refund(..)`, gets no credit note.
 
 ## Testing the crate
 
@@ -328,6 +342,6 @@ TEST_DATABASE_URL=mysql://root:password@127.0.0.1:3306/shop \
 ```
 
 CI runs fmt, clippy with `-D warnings` three ways, the tests and the docs on SQLite, and the tests
-on PostgreSQL 16 and MySQL 8.4, on every push. `tests/foundation.rs` migrates the tables, refuses
-an event without a good signature, and stores a signed one once on two servers sharing one
-database.
+on PostgreSQL 16 and MySQL 8.4, on every push. `tests/shop.rs` takes the whole journey, from a
+cart to a refund's credit note, and `tests/distributed.rs` takes it on three servers, with
+Stripe's webhooks duplicated and out of order.

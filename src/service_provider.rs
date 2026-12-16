@@ -6,13 +6,14 @@ use laravel::config::{Config, Env, Section};
 use laravel::container::{Container, Registrar};
 use laravel::foundation::ServiceProvider;
 use laravel::http::{IntoResponse, Json};
-use laravel::time::ExactDuration;
+use laravel::time::{ExactDuration, ToSpan};
 use laravel_cart::CartServiceProvider;
 use laravel_discount::DiscountServiceProvider;
 use laravel_inventory::InventoryServiceProvider;
 use laravel_orders::OrdersServiceProvider;
 use laravel_shipping_calculator::ShippingServiceProvider;
 
+use crate::events::outbox;
 use crate::http::{fake_checkout, return_pages};
 use crate::payments::fake::CHECKOUT;
 use crate::{Error, FakeGateway, PaymentGateway, console, models};
@@ -328,6 +329,9 @@ impl ServiceProvider for ShopServiceProvider {
         });
         return_pages::register(app);
         models::checkout::register(app);
+        app.ticks()
+            .every(1.second(), async || outbox::publish().await.map(drop))
+            .name("shop:outbox");
         console::register(app);
     }
 
@@ -499,13 +503,12 @@ pub struct ShopConfig {
 
 impl ShopConfig {
     /// The settings as the app has them.
-    #[allow(dead_code, reason = "steps 2 and 3 read it")]
     pub(crate) fn current() -> Self {
         laravel::config().section::<Self>().clone()
     }
 
     /// The prefix, unless it's unset or empty.
-    #[allow(dead_code, reason = "step 2 reads it without the stripe feature")]
+    #[cfg(feature = "stripe")]
     pub(crate) fn prefix(&self) -> Option<&str> {
         self.prefix.as_deref().filter(|prefix| !prefix.is_empty())
     }

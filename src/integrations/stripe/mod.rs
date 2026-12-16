@@ -85,7 +85,8 @@ impl Stripe {
             .token(&self.secret)
             .header("idempotency-key", key)
             .form(form)
-            .await?;
+            .await
+            .map_err(unreachable)?;
         Ok(answer(&response))
     }
 
@@ -93,7 +94,8 @@ impl Stripe {
     async fn get(&self, path: &str) -> laravel::Result<Result<Value, (u16, String)>> {
         let response = client::get(format!("{}{path}", self.api_base))
             .token(&self.secret)
-            .await?;
+            .await
+            .map_err(unreachable)?;
         Ok(answer(&response))
     }
 
@@ -121,6 +123,14 @@ fn answer(response: &client::Response) -> Result<Value, (u16, String)> {
         return Err((response.status().as_u16(), format!("Stripe: {message}")));
     }
     Ok(body)
+}
+
+/// The gateway's error for a call that got no answer from Stripe.
+fn unreachable(error: client::Error) -> laravel::Error {
+    Error::gateway(format!(
+        "Stripe couldn't be reached ({error}): try again, which the idempotency key makes safe, and check STRIPE_API_BASE and the server's network"
+    ))
+    .into()
 }
 
 fn field(name: &str, value: impl ToString) -> (String, String) {
@@ -209,6 +219,8 @@ impl PaymentGateway for Stripe {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ShopError;
+    use crate::common::cluster;
 
     #[test]
     fn keeps_its_secret_out_of_debug_output() {
@@ -218,5 +230,28 @@ mod tests {
         };
         let stripe = format!("{:?}", Stripe::from_config(&config).unwrap());
         assert!(!stripe.contains("hidden"), "{stripe}");
+    }
+
+    #[tokio::test]
+    async fn fails_as_the_gateway_when_stripe_cant_be_reached() {
+        let shop = cluster(1).await;
+        shop.on(0, async || {
+            let _http = client::fake()
+                .with("*", client::failed_connection())
+                .prevent_stray_requests();
+            let config = ShopConfig {
+                secret: Some("sk_test_unused".into()),
+                ..ShopConfig::default()
+            };
+            let stripe = Stripe::from_config(&config).unwrap();
+            for error in [
+                stripe.retrieve_checkout("cs_1").await.unwrap_err(),
+                stripe.expire_checkout("cs_1").await.unwrap_err(),
+            ] {
+                assert!(error.is_gateway_failed(), "{error}");
+                assert!(error.to_string().contains("STRIPE_API_BASE"), "{error}");
+            }
+        })
+        .await;
     }
 }

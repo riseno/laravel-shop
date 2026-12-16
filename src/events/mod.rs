@@ -1,6 +1,11 @@
-//! The shop's own events, dispatched as Laravel events after the change commits, so a
-//! `#[listener]` hears them and `#[listener(queued)]` hands them to the queue. An order's own
-//! events, such as `OrderPaid` and `OrderRefunded`, are laravel-orders'.
+//! The shop's own events. Each is written to the shop's outbox in the transaction that made the
+//! change, then dispatched as a Laravel event by the `shop:outbox` tick or `shop:sweep`, on
+//! whichever server gets to it first, so a `#[listener]` hears it and `#[listener(queued)]` hands
+//! it to the queue. A crash after the commit still delivers it, and may deliver it twice: give its
+//! `id` to laravel-orders' `Inbox::once`. An order's own events, such as `OrderPaid` and
+//! `OrderRefunded`, are laravel-orders'.
+
+pub(crate) mod outbox;
 
 use laravel::event::Event;
 use laravel::queue::Queueable;
@@ -27,6 +32,9 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Event, Queueable)]
 #[non_exhaustive]
 pub struct OrderPaidLate {
+    /// The event's id, a ULID, the same on every delivery: hand it to laravel-orders'
+    /// `Inbox::once` to act once.
+    pub id: String,
     pub order_id: i64,
     /// The order's organization, `0` without the `organization` feature.
     pub organization_id: i64,
@@ -43,17 +51,25 @@ pub struct OrderPaidLate {
 ///
 /// ```no_run
 /// use laravel::event::{Event, listener};
+/// use laravel_orders::Inbox;
 /// use laravel_shop::RefundFailed;
 ///
 /// #[listener]
 /// async fn tell_support(event: Event<RefundFailed>) -> laravel::Result<()> {
-///     tracing::error!(order = event.order_id, "a refund failed: {}", event.reason);
+///     Inbox::once("support", &event.id, async || {
+///         tracing::error!(order = event.order_id, "a refund failed: {}", event.reason);
+///         Ok(())
+///     })
+///     .await?;
 ///     Ok(())
 /// }
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Event, Queueable)]
 #[non_exhaustive]
 pub struct RefundFailed {
+    /// The event's id, a ULID, the same on every delivery: hand it to laravel-orders'
+    /// `Inbox::once` to act once.
+    pub id: String,
     pub order_id: i64,
     /// The order's organization, `0` without the `organization` feature.
     pub organization_id: i64,

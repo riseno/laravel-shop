@@ -1,17 +1,15 @@
 //! Invoices: a paid order's invoice and each refund's credit note come to the cent of what the
 //! gateway took or gave back, once each, whenever and however often the outbox delivers them.
 
-#![cfg(feature = "invoices")]
+#![cfg(all(feature = "invoices", feature = "stripe"))]
 
 mod common;
-mod paying;
 
-use common::usd;
+use common::{delivered, delivered_again, paid, recorded, usd};
 use laravel_invoices::{Invoice, InvoiceKind, InvoiceLine, InvoiceStatus};
 use laravel_orders::prelude::{Address, NewLine, NewOrder, Order, Payment, ShippingMethod};
 use laravel_orders::{OrderPaid, OrderRefunded};
 use laravel_shop::{GatewayTax, prelude::*};
-use paying::{delivered, delivered_again, paid, recorded, refunded, session};
 
 /// The order's invoice.
 async fn invoice_of(order: &Order) -> laravel::Result<Invoice> {
@@ -54,7 +52,7 @@ async fn invoices_a_paid_order_to_the_cent_of_what_it_took() {
                     .postcode("SW1Y 4JH"),
             );
         // 4.13 on 49.49 is 8.345%, which no line's share comes to evenly.
-        let order = paid(order, "4.13").await?;
+        let order = paid(&shop.apps[0], order, "4.13").await;
         delivered().await?;
 
         let invoice = invoice_of(&order).await?;
@@ -96,26 +94,20 @@ async fn invoices_a_paid_order_to_the_cent_of_what_it_took() {
 async fn names_the_taxes_as_the_gateway_does_when_they_add_up() {
     let shop = common::cluster(1).await;
     shop.on(0, async || -> laravel::Result<()> {
-        let lamp = paid(
-            NewOrder::new().line(NewLine::new("Lamp", usd("40.00"))),
-            "8.60",
-        )
-        .await?;
+        let lamp = NewOrder::new().line(NewLine::new("Lamp", usd("40.00")));
+        let lamp = paid(&shop.apps[0], lamp, "8.60").await;
         shop.gateway.tax(
-            session(&lamp),
+            common::payment(&lamp).await.session_id.unwrap(),
             vec![
                 GatewayTax::new("VAT", "20", usd("8.00")),
                 GatewayTax::new("City tax", "1.5", usd("0.60")),
             ],
         );
         // The gateway's 2.00 isn't the 2.15 the payment's tax was.
-        let book = paid(
-            NewOrder::new().line(NewLine::new("Book", usd("10.00"))),
-            "2.15",
-        )
-        .await?;
+        let book = NewOrder::new().line(NewLine::new("Book", usd("10.00")));
+        let book = paid(&shop.apps[0], book, "2.15").await;
         shop.gateway.tax(
-            session(&book),
+            common::payment(&book).await.session_id.unwrap(),
             vec![GatewayTax::new("VAT", "20", usd("2.00"))],
         );
         delivered().await?;
@@ -157,15 +149,13 @@ async fn credits_each_refund_once_to_what_it_gave_back() {
                     .discount(usd("0.01")),
             )
             .shipping(ShippingMethod::new("Post", usd("2.00")));
-        let mut order = paid(order, "0.50").await?;
+        let mut order = paid(&shop.apps[0], order, "0.50").await;
         let sticker = order.lines[0].id;
         let mut refunds = Vec::new();
-        for i in 0..3 {
-            let refund = order.refund(format!("re_{i}")).line(sticker, 1).await?;
-            refunds.push(refunded(&refund, "0.10").await?);
+        for _ in 0..3 {
+            refunds.push(Shop::refund(&mut order).line(sticker, 1).await?);
         }
-        let refund = order.refund("re_rest").amount(usd("2.00")).await?;
-        refunds.push(refunded(&refund, "0.20").await?);
+        refunds.push(Shop::refund(&mut order).amount(usd("2.20")).await?);
         delivered().await?;
 
         let invoice = invoice_of(&order).await?;
@@ -205,9 +195,8 @@ async fn credits_a_full_refund_with_its_shipping() {
         let order = NewOrder::new()
             .line(NewLine::new("Mug", usd("8.50")).quantity(3))
             .shipping(ShippingMethod::new("Standard", usd("4.99")));
-        let mut order = paid(order, "2.44").await?;
-        let refund = order.refund("re_all").all().await?;
-        refunded(&refund, "2.44").await?;
+        let mut order = paid(&shop.apps[0], order, "2.44").await;
+        Shop::refund(&mut order).all().await?;
         delivered().await?;
 
         let notes: Vec<Invoice> = invoice_of(&order).await?.credit_notes().get().await?;
@@ -231,10 +220,9 @@ async fn credits_a_refund_heard_before_its_invoice() {
     let shop = common::cluster(1).await;
     shop.on(0, async || -> laravel::Result<()> {
         let order = NewOrder::new().line(NewLine::new("Mug", usd("8.50")).quantity(2));
-        let mut order = paid(order, "1.70").await?;
+        let mut order = paid(&shop.apps[0], order, "1.70").await;
         let line = order.lines[0].id;
-        let refund = order.refund("re_1").line(line, 1).await?;
-        refunded(&refund, "0.85").await?;
+        Shop::refund(&mut order).line(line, 1).await?;
         let [heard_first] = recorded::<OrderRefunded>().await?.try_into().unwrap();
         let [paid] = recorded::<OrderPaid>().await?.try_into().unwrap();
 
@@ -261,8 +249,9 @@ async fn invoices_a_guest_by_email_or_as_a_guest() {
     let shop = common::cluster(1).await;
     shop.on(0, async || -> laravel::Result<()> {
         let mug = || NewLine::new("Mug", usd("8.50"));
-        let emailed = paid(NewOrder::new().email("guest@example.com").line(mug()), "0").await?;
-        let unknown = paid(NewOrder::new().line(mug()), "0").await?;
+        let emailed = NewOrder::new().email("guest@example.com").line(mug());
+        let emailed = paid(&shop.apps[0], emailed, "0").await;
+        let unknown = paid(&shop.apps[0], NewOrder::new().line(mug()), "0").await;
         delivered().await?;
 
         let emailed = invoice_of(&emailed).await?;
@@ -305,7 +294,7 @@ async fn shares_the_tax_over_more_lines_than_stripe_takes() {
         let order = (0..101).fold(NewOrder::new(), |order, i| {
             order.line(NewLine::new(format!("Card {i}"), usd("1.00")))
         });
-        let order = paid(order, "8.33").await?;
+        let order = paid(&shop.apps[0], order, "8.33").await;
         delivered().await?;
 
         let invoice = invoice_of(&order).await?;

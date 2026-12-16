@@ -3,14 +3,16 @@
 use laravel::console::{Console, clap};
 use laravel::container::Registrar;
 
+use crate::events::outbox;
 use crate::models::refunding;
 use crate::payments::webhooks;
 
 /// How many webhooks a sweep takes.
 const BATCH: u64 = 100;
 
-/// Handle the webhooks that failed or whose server went down, and send the refunds the gateway
-/// hasn't taken. Each is under a lease, so it's safe on every server at once.
+/// Handle the webhooks that failed or whose server went down, send the refunds the gateway hasn't
+/// taken, and publish the shop's events the `shop:outbox` tick hasn't. Each is under a lease, so
+/// it's safe on every server at once.
 #[derive(clap::Parser)]
 #[command(name = "shop:sweep")]
 pub(crate) struct SweepCommand;
@@ -27,8 +29,9 @@ impl SweepCommand {
             }
         }
         let refunds = refunding::send_due().await?;
+        let events = outbox::publish().await?;
         console.success(format!(
-            "Handled {handled} webhooks and sent {refunds} refunds."
+            "Handled {handled} webhooks, sent {refunds} refunds and published {events} events."
         ));
         if failed > 0 {
             console.warn(format!(

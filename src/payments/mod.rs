@@ -201,7 +201,6 @@ pub enum PaymentEvent {
 }
 
 /// The application's gateway.
-#[allow(dead_code, reason = "steps 2 and 3 call it")]
 pub(crate) async fn gateway() -> laravel::Result<laravel::container::Inject<dyn PaymentGateway>> {
     laravel::resolve::<dyn PaymentGateway>().await
 }
