@@ -138,12 +138,12 @@ with a `500` until it's set.
   event on a second server, changes nothing.
 - An event that can't be handled yet is kept, and `shop:sweep` tries it again with backoff, up to
   every 32 minutes, until it's handled.
-  - Each app on a shared Stripe account needs its own `STRIPE_PREFIX`. Without one, their
-    idempotency keys collide, and each gets the other's events, which it tries forever.
   - Stripe gets `200 {"received": true, ..}` once the event is stored, and a `500` if it can't
     be stored, so that Stripe sends it again.
 - Events of another app on the same Stripe account (by `STRIPE_PREFIX`), of a connected account,
   or of a session the shop didn't open are acknowledged and ignored.
+  - Each app on a shared Stripe account needs its own `STRIPE_PREFIX`. Without one, their
+    idempotency keys collide, and each gets the other's events, which it tries forever.
 - `GET /shop/checkout/success` reads the session from Stripe and settles it as the webhook
   would, so a customer sees the order paid before the webhook comes. Anyone can load it, so it
   asks Stripe about an open session 5 times a minute at most, on each server.

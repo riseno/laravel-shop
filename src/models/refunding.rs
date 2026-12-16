@@ -340,7 +340,7 @@ pub(crate) async fn send_after_commit(
 
 /// Sends refund `id` to the gateway under a lease: whether the gateway took it. `false` too when
 /// another server has it, or it's sent. A refusal is kept on the refund, and `shop:sweep` sends
-/// it again after a backoff.
+/// it again after a backoff; one that isn't `retryable` fails the refund instead.
 async fn send(id: i64, organization_id: i64) -> laravel::Result<bool> {
     let row = db::table("shop_refunds")
         .filter(col("id").eq(id) & col("organization_id").eq(organization_id));
