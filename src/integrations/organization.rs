@@ -22,7 +22,6 @@ pub(crate) const fn current_organization() -> i64 {
 /// Runs `work` with organization `id` current, as a command, a listener or a job has none:
 /// `None` when the organization is gone. Organization `0` is the orders placed outside one.
 #[cfg(feature = "organization")]
-#[allow(dead_code, reason = "step 3 settles with it")]
 pub(crate) async fn in_organization<T, F>(
     id: i64,
     work: impl FnOnce() -> F,
@@ -43,7 +42,6 @@ where
 
 /// Runs `work`: without the `organization` feature there's one set of orders.
 #[cfg(not(feature = "organization"))]
-#[allow(dead_code, reason = "step 3 settles with it")]
 pub(crate) async fn in_organization<T, F>(
     _: i64,
     work: impl FnOnce() -> F,

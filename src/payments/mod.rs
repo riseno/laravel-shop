@@ -150,8 +150,9 @@ pub enum PaymentEvent {
     /// all, tax included.
     Refunded { payment_id: String, refunded: Money },
     /// A refund the gateway took has failed since, so the money stayed with the shop. `refund_id`
-    /// is the gateway's, as [`PaymentGateway::refund`] returned it.
-    RefundFailed { refund_id: String },
+    /// is the gateway's, as [`PaymentGateway::refund`] returned it, and `reason` the gateway's
+    /// word for why, such as Stripe's `expired_or_canceled_card`: `unknown` when it gave none.
+    RefundFailed { refund_id: String, reason: String },
 }
 
 /// The application's gateway.
