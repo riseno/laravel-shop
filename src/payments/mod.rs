@@ -80,6 +80,51 @@ pub trait PaymentGateway: Send + Sync + 'static {
         amount: &Money,
         idempotency_key: &str,
     ) -> laravel::Result<String>;
+
+    /// The taxes the paid session charged, each with its name, percent and amount, which add up
+    /// to its tax. Invoices name them; a gateway that can't say returns none, and the invoice then
+    /// shows the tax at the rate it comes to.
+    async fn taxes(&self, session_id: &str) -> laravel::Result<Vec<GatewayTax>> {
+        let _ = session_id;
+        Ok(Vec::new())
+    }
+}
+
+/// A tax a paid session charged, as [`PaymentGateway::taxes`] reads it.
+///
+/// ```
+/// use laravel_currency::Money;
+/// use laravel_shop::GatewayTax;
+///
+/// let tax = GatewayTax::new("Sales Tax (New York)", "8.875", Money::of("8.88", "USD")?);
+/// assert_eq!(tax.percent, "8.875");
+/// # Ok::<(), laravel_currency::Error>(())
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct GatewayTax {
+    pub name: String,
+    /// The rate, such as `8.875` for 8.875%.
+    pub percent: String,
+    pub amount: Money,
+}
+
+impl GatewayTax {
+    /// A tax of `amount` at `percent`, named as the gateway names it.
+    ///
+    /// ```
+    /// # use laravel_currency::Money;
+    /// let vat = laravel_shop::GatewayTax::new("VAT", "20", Money::of("2.00", "EUR")?);
+    /// # Ok::<(), laravel_currency::Error>(())
+    /// ```
+    #[must_use]
+    pub fn new(name: impl Into<String>, percent: impl Into<String>, amount: Money) -> Self {
+        Self {
+            name: name.into(),
+            percent: percent.into(),
+            amount,
+        }
+    }
 }
 
 /// What [`PaymentGateway::create_checkout`] opens a session for.

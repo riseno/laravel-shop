@@ -7,7 +7,7 @@ use sha2::Sha256;
 
 use super::{ATTEMPT, ORDER, PREFIX};
 use crate::payments::webhooks::Webhook;
-use crate::{Error, PaymentEvent};
+use crate::{Error, GatewayTax, PaymentEvent};
 
 /// Check a `Stripe-Signature` header against the body it signed: `t=` is when, and any `v1=` is
 /// the HMAC-SHA256 of `"{t}.{body}"` with the endpoint's secret. Other schemes are ignored, as
@@ -148,6 +148,30 @@ pub(super) fn session_event(session: &Value) -> laravel::Result<Option<PaymentEv
     })
 }
 
+/// The taxes of a session retrieved with its `total_details.breakdown`, named as Stripe Tax names
+/// them, such as `Sales Tax (New York)`, without the ones that came to nothing. One without a
+/// percentage is left out too, so the rest don't add up and the invoice shows the tax at its rate.
+pub(super) fn taxes(session: &Value) -> laravel::Result<Vec<GatewayTax>> {
+    let breakdown = session["total_details"]["breakdown"]["taxes"].as_array();
+    let mut taxes = Vec::new();
+    for tax in breakdown.into_iter().flatten() {
+        let amount = money(session, &tax["amount"])?;
+        let rate = &tax["rate"];
+        let Some(percent) = rate["percentage"].as_number() else {
+            continue;
+        };
+        if amount.is_zero() {
+            continue;
+        }
+        let mut name = rate["display_name"].as_str().unwrap_or("Tax").to_owned();
+        if let Some(jurisdiction) = rate["jurisdiction"].as_str() {
+            name = format!("{name} ({jurisdiction})");
+        }
+        taxes.push(GatewayTax::new(name, percent.to_string(), amount));
+    }
+    Ok(taxes)
+}
+
 /// The order a session the shop opened names, or its charge or refund.
 fn order_id(object: &Value) -> Option<i64> {
     (object["metadata"][ORDER].as_str()).and_then(|id| id.parse().ok())
@@ -261,6 +285,28 @@ mod tests {
         // ...and a paid session without its amounts is refused, not paid with none.
         let bare = br#"{"id":"evt_10","type":"checkout.session.completed","data":{"object":{"id":"cs_5","status":"complete","payment_status":"paid","metadata":{"shop_order_id":"42"}}}}"#;
         assert!(parse(bare).is_err());
+    }
+
+    #[test]
+    fn reads_the_tax_breakdown() {
+        let session: Value = serde_json::from_str(r#"{"id":"cs_1","object":"checkout.session","currency":"usd","total_details":{"amount_tax":1093,"breakdown":{"taxes":[
+            {"amount":888,"rate":{"display_name":"Sales Tax","percentage":8.875,"jurisdiction":"New York","inclusive":false}},
+            {"amount":200,"rate":{"display_name":"VAT","percentage":20,"jurisdiction":null,"inclusive":false}},
+            {"amount":0,"rate":{"display_name":"Exempt","percentage":0}},
+            {"amount":5,"rate":{"display_name":"Levy","percentage":null}}]}}}"#).unwrap();
+        let usd = |cents| Money::from_stripe(cents, "usd").unwrap();
+        assert_eq!(
+            taxes(&session).unwrap(),
+            [
+                GatewayTax::new("Sales Tax (New York)", "8.875", usd(888)),
+                GatewayTax::new("VAT", "20", usd(200)),
+            ]
+        );
+        let without: Value = serde_json::from_str(
+            r#"{"id":"cs_2","currency":"usd","total_details":{"amount_tax":0}}"#,
+        )
+        .unwrap();
+        assert!(taxes(&without).unwrap().is_empty());
     }
 
     #[test]

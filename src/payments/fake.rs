@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use async_trait::async_trait;
@@ -6,7 +7,7 @@ use laravel_currency::Money;
 use laravel_orders::OrderLine;
 
 use super::webhooks::{self, Received, Webhook};
-use super::{CheckoutRequest, GatewaySession, PaymentEvent, PaymentGateway};
+use super::{CheckoutRequest, GatewaySession, GatewayTax, PaymentEvent, PaymentGateway};
 use crate::{Error, ShopPayment};
 
 /// Where the fake's checkout page is, outside production: `/{session}` shows the order, and
@@ -36,6 +37,7 @@ struct FakeState {
     refunds: Vec<FakeRefund>,
     expired: Vec<String>,
     paid: Vec<String>,
+    taxes: HashMap<String, Vec<GatewayTax>>,
     failing: bool,
 }
 
@@ -120,6 +122,21 @@ impl FakeGateway {
     #[must_use]
     pub fn expired(&self) -> Vec<String> {
         self.state().expired.clone()
+    }
+
+    /// Name the taxes of a session, which [`PaymentGateway::taxes`] then reports, as Stripe Tax's
+    /// breakdown would. The fake still charges none itself.
+    ///
+    /// ```
+    /// use laravel_currency::Money;
+    /// use laravel_shop::{FakeGateway, GatewayTax};
+    ///
+    /// let gateway = FakeGateway::new();
+    /// gateway.tax("cs_fake_1", vec![GatewayTax::new("VAT", "20", Money::of("2.00", "EUR")?)]);
+    /// # Ok::<(), laravel_currency::Error>(())
+    /// ```
+    pub fn tax(&self, session_id: impl Into<String>, taxes: Vec<GatewayTax>) {
+        self.state().taxes.insert(session_id.into(), taxes);
     }
 
     /// Make every call fail, as an outage would, until it's called with `false`.
@@ -294,6 +311,16 @@ impl PaymentGateway for FakeGateway {
             idempotency_key: idempotency_key.to_owned(),
         });
         Ok(id)
+    }
+
+    async fn taxes(&self, session_id: &str) -> laravel::Result<Vec<GatewayTax>> {
+        self.check()?;
+        Ok(self
+            .state()
+            .taxes
+            .get(session_id)
+            .cloned()
+            .unwrap_or_default())
     }
 }
 

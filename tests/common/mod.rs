@@ -172,6 +172,7 @@ async fn cluster_with(
                     ("DATABASE_URL", url.as_str()),
                     ("DB_MAX_CONNECTIONS", "4"),
                     ("STRIPE_WEBHOOK_SECRET", WEBHOOK_SECRET),
+                    ("INVOICES_SELLER_NAME", "Test Shop"),
                 ])
                 .with_envs(envs.iter().copied())
                 .with_providers(|providers| {
