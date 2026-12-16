@@ -146,6 +146,20 @@ pub async fn cluster_of(
     n: usize,
     configure: impl Fn(ShopServiceProvider) -> ShopServiceProvider,
 ) -> Cluster {
+    cluster_with(n, &[], configure).await
+}
+
+/// `n` instances as [`cluster`] makes them, with the settings `envs` names too, as in
+/// `[("SHOP_LATE_PAYMENTS", "keep")]`.
+pub async fn cluster_with_env(n: usize, envs: &[(&str, &str)]) -> Cluster {
+    cluster_with(n, envs, |provider| provider).await
+}
+
+async fn cluster_with(
+    n: usize,
+    envs: &[(&str, &str)],
+    configure: impl Fn(ShopServiceProvider) -> ShopServiceProvider,
+) -> Cluster {
     let (url, database) = new_database();
     let gateway = FakeGateway::new();
     let apps: Vec<Application> = (0..n)
@@ -159,6 +173,7 @@ pub async fn cluster_of(
                     ("DB_MAX_CONNECTIONS", "4"),
                     ("STRIPE_WEBHOOK_SECRET", WEBHOOK_SECRET),
                 ])
+                .with_envs(envs.iter().copied())
                 .with_providers(|providers| {
                     providers.add(provider);
                 })

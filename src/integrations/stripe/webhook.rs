@@ -98,6 +98,10 @@ pub(crate) fn parse(body: &[u8]) -> laravel::Result<Webhook> {
         "refund.failed" if ours => {
             (object["id"].as_str()).map(|refund_id| PaymentEvent::RefundFailed {
                 refund_id: refund_id.to_owned(),
+                reason: object["failure_reason"]
+                    .as_str()
+                    .unwrap_or("unknown")
+                    .to_owned(),
             })
         }
         _ => None,
@@ -250,7 +254,8 @@ mod tests {
         assert_eq!(
             parse(failed).unwrap().event,
             Some(PaymentEvent::RefundFailed {
-                refund_id: "re_1".into()
+                refund_id: "re_1".into(),
+                reason: "unknown".into(),
             })
         );
         // ...and a paid session without its amounts is refused, not paid with none.
