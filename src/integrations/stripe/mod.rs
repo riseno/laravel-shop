@@ -230,14 +230,13 @@ impl PaymentGateway for Stripe {
 
 #[cfg(test)]
 mod tests {
-    use laravel::db::values;
     use laravel::testing::prelude::*;
-    use laravel::time::Timestamp;
+    use laravel::time::ToSpan;
     use laravel_orders::Order;
     use serde_json::json;
 
     use super::*;
-    use crate::common::{checkout, cluster, cluster_of, refunds, rows};
+    use crate::common::{checkout, cluster, cluster_of, refunds};
     use crate::testing::{SendsStripeWebhooks, StripeEvent};
     use crate::{RefundFailed, Shop, ShopError, ShopRefundStatus};
 
@@ -330,10 +329,7 @@ mod tests {
                         Some("Stripe: Too many requests.")
                     )
                 );
-                rows("shop_refunds", "order_id", &order)
-                    .update(values! { locked_until: None::<Timestamp> })
-                    .await
-                    .unwrap();
+                crate::testing::travel(1.hour()).await.unwrap();
                 order
             })
             .await;

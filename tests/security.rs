@@ -17,7 +17,7 @@ use laravel_shop::{CheckoutRequest, GatewaySession, OrderPaidLate, sign_stripe_w
 
 #[tokio::test]
 async fn refuses_every_event_when_the_webhook_secret_is_empty() {
-    let shop = common::cluster_with_env(1, &[("STRIPE_WEBHOOK_SECRET", "")]).await;
+    let shop = common::cluster_with_env(1, &[("SHOP_STRIPE_WEBHOOK_SECRET", "")]).await;
     let checkout = shop.on(0, async || checkout(1).await).await;
     let body = serde_json::json!({
         "id": "evt_forged",
@@ -54,6 +54,33 @@ async fn refuses_every_event_when_the_webhook_secret_is_empty() {
         )
     })
     .await;
+}
+
+/// laravel-ticketing's secret, `STRIPE_WEBHOOK_SECRET`, signs none of the shop's events.
+#[tokio::test]
+async fn refuses_an_event_signed_with_another_packages_webhook_secret() {
+    let shop = common::cluster_with_env(1, &[("STRIPE_WEBHOOK_SECRET", "whsec_ticketing")]).await;
+    let checkout = shop.on(0, async || checkout(1).await).await;
+    let event = StripeEvent::paid(&checkout);
+    let (body, signature) = shop
+        .on(0, async || {
+            let now = from_now(0).as_second();
+            (
+                event.body().await,
+                event.signature("whsec_ticketing", now).await,
+            )
+        })
+        .await;
+    (shop.apps[0].post("/shop/stripe/webhook"))
+        .header("content-type", "application/json")
+        .header("stripe-signature", signature)
+        .body(body)
+        .await
+        .assert_status(400);
+    (shop.apps[0]
+        .stripe_webhook(StripeEvent::paid(&checkout))
+        .await)
+        .assert_ok();
 }
 
 /// The fake gateway, counting the sessions retrieved.
@@ -194,4 +221,126 @@ async fn refunds_a_second_payment_of_a_paid_order_though_late_payments_are_kept(
         );
     })
     .await;
+}
+
+/// Acme's checkout and Globex's, each of its shop's `#1001`.
+#[cfg(feature = "organization")]
+async fn acme_and_globex(
+    shop: &common::Cluster,
+) -> [(laravel_organization::Organization, ShopCheckout); 2] {
+    use laravel::model::create;
+    use laravel_organization::Organization;
+
+    let shops = shop
+        .on(0, async || {
+            let mut shops = Vec::new();
+            for name in ["Acme", "Globex"] {
+                let organization = create!(Organization {
+                    name: name,
+                    owner_id: 1
+                })
+                .await
+                .unwrap();
+                let checkout = (organization
+                    .execute(|| async { Ok(checkout(1).await) })
+                    .await)
+                    .unwrap();
+                shops.push((organization, checkout));
+            }
+            shops
+        })
+        .await;
+    let shops: [_; 2] = shops.try_into().unwrap();
+    assert_eq!(shops[0].1.order.number, shops[1].1.order.number);
+    shops
+}
+
+#[cfg(feature = "organization")]
+#[tokio::test]
+async fn one_organization_reads_none_of_anothers_payments_or_refunds() {
+    use laravel_organization::BelongsToTenant as _;
+
+    let shop = common::cluster(1).await;
+    let [(acme, at_acme), (globex, at_globex)] = acme_and_globex(&shop).await;
+    (shop.apps[0]
+        .stripe_webhook(StripeEvent::paid(&at_acme))
+        .await)
+        .assert_ok();
+    shop.on(0, async || {
+        let refunded = acme
+            .execute(|| async {
+                Shop::refund(&mut common::reload(&at_acme.order).await)
+                    .amount(usd("1.00"))
+                    .await
+            })
+            .await
+            .unwrap();
+        globex
+            .execute(|| async {
+                let payment = ShopPayment::for_order(&at_acme.order).await?;
+                assert!(payment.is_none(), "Globex read Acme's payment: {payment:?}");
+                let payments: Vec<i64> = ShopPayment::scoped().pluck(ShopPayment::id).await?;
+                assert_eq!(payments, [at_globex.payment.id]);
+                assert_eq!(ShopRefund::scoped().count().await?, 0);
+                Ok(())
+            })
+            .await
+            .unwrap();
+        acme.execute(|| async {
+            assert_eq!(payment(&at_acme.order).await.id, at_acme.payment.id);
+            let refunds: Vec<i64> = ShopRefund::scoped().pluck(ShopRefund::id).await?;
+            assert_eq!(refunds, [refunded.id]);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    })
+    .await;
+}
+
+#[cfg(feature = "organization")]
+#[tokio::test]
+async fn one_organization_cannot_resume_cancel_or_refund_anothers_order() {
+    use laravel_orders::OrderError as _;
+
+    let shop = common::cluster(1).await;
+    let [(_, at_acme), (globex, _)] = acme_and_globex(&shop).await;
+    shop.on(0, async || {
+        globex
+            .execute(|| async {
+                let mut order = at_acme.order.clone();
+                let resumed = Shop::resume(&order).await.map(|checkout| checkout.order);
+                let cancelled = Shop::cancel(&mut order).await;
+                for refused in [resumed, cancelled] {
+                    let error = refused.expect_err("Acme's order");
+                    assert!(error.is_order_not_found(), "{error}");
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+    })
+    .await;
+    assert!(
+        shop.gateway.expired().is_empty(),
+        "Globex closed Acme's session"
+    );
+
+    (shop.apps[0]
+        .stripe_webhook(StripeEvent::paid(&at_acme))
+        .await)
+        .assert_ok();
+    shop.on(0, async || {
+        globex
+            .execute(|| async {
+                let refunded = Shop::refund(&mut at_acme.order.clone()).all().await;
+                let error = refunded.expect_err("Acme's order");
+                assert!(error.is_order_not_found(), "{error}");
+                Ok(())
+            })
+            .await
+            .unwrap();
+    })
+    .await;
+    assert!(shop.gateway.refunds().is_empty());
 }

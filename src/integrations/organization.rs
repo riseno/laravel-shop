@@ -4,6 +4,7 @@
 #[cfg(feature = "organization")]
 use laravel::model::Changes;
 use laravel::model::{Draft, Hooks};
+use laravel_orders::Order;
 
 use crate::{ShopPayment, ShopRefund};
 
@@ -17,6 +18,16 @@ pub(crate) fn current_organization() -> i64 {
 #[cfg(not(feature = "organization"))]
 pub(crate) const fn current_organization() -> i64 {
     0
+}
+
+/// Refuses an order of another organization than the current one, as laravel-orders' own reads
+/// do: its `NotFound`, or its `NoShop` with none current.
+pub(crate) fn check_current(order: &Order) -> laravel::Result<()> {
+    match current_organization() {
+        id if id == order.organization_id => Ok(()),
+        0 => Err(laravel_orders::Error::NoShop.into()),
+        _ => Err(laravel_orders::Error::NotFound.into()),
+    }
 }
 
 /// Runs `work` with organization `id` current, as a command, a listener or a job has none:

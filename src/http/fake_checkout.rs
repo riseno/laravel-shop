@@ -8,22 +8,21 @@ use laravel::view::Html;
 use crate::payments::fake::CHECKOUT;
 use crate::{FakeGateway, FakeSession, PaymentEvent, PaymentGateway};
 
-/// `GET /shop/fake-checkout/{session}`: the session's lines and total, and while it's open,
-/// buttons that pay it or go back.
+/// `GET /shop/fake-checkout/{session}`: the order's number, lines, shipping and total, and while
+/// it's open, buttons that pay it or go back.
 pub(crate) async fn show(Params(id): Params<String>) -> laravel::Result<Html> {
     let (fake, session) = session(&id).await?;
+    let shipping = (session.shipping.iter()).map(|method| (method.service.clone(), method.price));
     let lines: String = (session.lines.iter())
         .map(|line| {
             let title = match line.quantity {
                 1 => line.title.clone(),
                 quantity => format!("{quantity} × {}", line.title),
             };
-            format!(
-                "<tr><td>{}</td><td>{}</td></tr>\n",
-                escape(&title),
-                line.total
-            )
+            (title, line.total)
         })
+        .chain(shipping)
+        .map(|(title, total)| format!("<tr><td>{}</td><td>{total}</td></tr>\n", escape(&title)))
         .collect();
     let action = format!("{CHECKOUT}/{}", escape(&session.id));
     let buttons = match fake.retrieve_checkout(&session.id).await? {
@@ -50,7 +49,7 @@ pub(crate) async fn show(Params(id): Params<String>) -> laravel::Result<Html> {
 {buttons}
 </body>
 </html>"#,
-        order = session.order_id,
+        order = escape(&session.number),
         total = session.total,
     )))
 }

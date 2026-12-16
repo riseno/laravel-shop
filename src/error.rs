@@ -58,7 +58,7 @@ pub enum Error {
     /// A webhook's `Stripe-Signature` is missing, bad or too old, as the reason says: it isn't
     /// from Stripe, or it's signed with another endpoint's secret.
     #[error(
-        "The webhook's Stripe-Signature isn't valid ({0}): set STRIPE_WEBHOOK_SECRET to the signing secret of this endpoint in Stripe's dashboard, and check the server's clock"
+        "The webhook's Stripe-Signature isn't valid ({0}): set SHOP_STRIPE_WEBHOOK_SECRET to the signing secret of this endpoint in Stripe's dashboard, and check the server's clock"
     )]
     #[status(400)]
     InvalidSignature(String),
@@ -125,7 +125,7 @@ impl Error {
     ///
     /// let unsigned = Error::InvalidSignature("no v1 signature matches".into());
     /// assert_eq!(unsigned.message(), "That request isn't from Stripe.");
-    /// assert!(unsigned.to_string().contains("STRIPE_WEBHOOK_SECRET"));
+    /// assert!(unsigned.to_string().contains("SHOP_STRIPE_WEBHOOK_SECRET"));
     /// ```
     #[must_use]
     pub fn message(&self) -> String {

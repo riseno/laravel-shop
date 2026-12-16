@@ -29,7 +29,7 @@ impl SweepCommand {
             }
         }
         let refunds = refunding::send_due().await?;
-        let events = outbox::publish().await?;
+        let events = outbox::Outbox::publish().await?;
         console.success(format!(
             "Handled {handled} webhooks, sent {refunds} refunds and published {events} events."
         ));

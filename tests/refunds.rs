@@ -6,9 +6,7 @@
 mod common;
 
 use common::{checkout, payment, refunds, reload, session_id, usd};
-use laravel::db::values;
 use laravel::testing::prelude::*;
-use laravel::time::Timestamp;
 use laravel_orders::Order;
 use laravel_shop::prelude::*;
 use laravel_shop::testing::{SendsStripeWebhooks, StripeEvent};
@@ -163,12 +161,14 @@ async fn keeps_a_refund_the_gateway_refused_and_the_sweep_sends_it_once() {
     shop.gateway.fail(false);
     (shop.apps[0].command("shop:sweep").await).assert_error_output_contains("sent 0 refunds");
     shop.on(0, async || {
-        common::rows("shop_refunds", "order_id", &order)
-            .update(values! { locked_until: None::<Timestamp> })
-            .await
-            .unwrap();
+        laravel_shop::testing::travel(10.seconds()).await
     })
-    .await;
+    .await
+    .unwrap();
+    (shop.apps[0].command("shop:sweep").await).assert_error_output_contains("sent 0 refunds");
+    shop.on(0, async || laravel_shop::testing::travel(1.hour()).await)
+        .await
+        .unwrap();
     let swept = shop
         .race(4, |i| {
             let app = shop.apps[i % 2].clone();

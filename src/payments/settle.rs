@@ -1,10 +1,16 @@
 //! Settling payment events: a paid session pays its order, or is late; an expired one closes;
 //! a refund made in the dashboard or failed since is recorded.
 
+use std::pin::Pin;
+
 use laravel::db::Transaction;
 use laravel::model::{create, update};
+use laravel::time::Timestamp;
 use laravel_currency::Money;
-use laravel_orders::{OrderError, Payment, PaymentStatus};
+use laravel_orders::{
+    FulfilmentStatus, Order, OrderError, OrderLine, OrderRefund, OrderRefundLine, Payment,
+    PaymentStatus,
+};
 
 use super::PaymentEvent;
 use crate::events::outbox;
@@ -31,10 +37,9 @@ pub(crate) async fn process(event: PaymentEvent) -> laravel::Result<()> {
         } => {
             let payment = session(&session_id, order_id, attempt).await?;
             let organization_id = payment.organization_id;
-            as_organization(
-                organization_id,
-                paid(payment, session_id, payment_id, total, tax),
-            )
+            as_organization(organization_id, || {
+                paid(payment, session_id, payment_id, total, tax)
+            })
             .await
         }
         PaymentEvent::Expired {
@@ -46,7 +51,7 @@ pub(crate) async fn process(event: PaymentEvent) -> laravel::Result<()> {
             let row = ShopPayment::id.eq(payment.id)
                 & ShopPayment::organization_id.eq(payment.organization_id)
                 & ShopPayment::status.eq(ShopPaymentStatus::Open);
-            as_organization(payment.organization_id, async {
+            as_organization(payment.organization_id, || async {
                 update!(ShopPayment::query().filter(row) { status: ShopPaymentStatus::Expired })
                     .await?;
                 Ok(())
@@ -67,7 +72,7 @@ pub(crate) async fn process(event: PaymentEvent) -> laravel::Result<()> {
                 ))
             })?;
             let organization_id = payment.organization_id;
-            as_organization(organization_id, dashboard_refund(payment, refunded)).await
+            as_organization(organization_id, || dashboard_refund(payment, refunded)).await
         }
         PaymentEvent::RefundFailed { refund_id, reason } => {
             let refund = unscoped(ShopRefund::first_where(
@@ -80,7 +85,7 @@ pub(crate) async fn process(event: PaymentEvent) -> laravel::Result<()> {
                 ))
             })?;
             let organization_id = refund.organization_id;
-            as_organization(organization_id, failed(refund, reason)).await
+            as_organization(organization_id, || failed(refund, reason)).await
         }
     }
 }
@@ -108,18 +113,24 @@ async fn session(
     )))
 }
 
-/// Runs `work` as organization `id`. One that's gone has nothing left to settle.
-async fn as_organization(
+/// Runs `work` as organization `id`. One that's gone has nothing left to settle. Built and boxed
+/// here, as a debug build would keep each arm's future on the stack of the `match` in `process`.
+fn as_organization<F>(
     id: i64,
-    work: impl Future<Output = laravel::Result<()>>,
-) -> laravel::Result<()> {
-    if in_organization(id, || work).await?.is_none() {
-        tracing::warn!(
-            organization = id,
-            "A payment event's organization is gone, so it was ignored"
-        );
-    }
-    Ok(())
+    work: impl FnOnce() -> F,
+) -> Pin<Box<impl Future<Output = laravel::Result<()>>>>
+where
+    F: Future<Output = laravel::Result<()>>,
+{
+    Box::pin(async move {
+        if in_organization(id, work).await?.is_none() {
+            tracing::warn!(
+                organization = id,
+                "A payment event's organization is gone, so it was ignored"
+            );
+        }
+        Ok(())
+    })
 }
 
 /// Records what the gateway took, and pays the order with it, before tax; or, when the order
@@ -266,10 +277,22 @@ async fn dashboard_refund(found: ShopPayment, refunded: Money) -> laravel::Resul
     .await
 }
 
-/// A refund the gateway failed after taking it, or refused for good: `Failed`, once, and
-/// `RefundFailed` in the outbox with it. The order's refund stays, as the money is owed.
+/// A refund the gateway refused for good, or failed after taking it: `Failed`, once, and
+/// `RefundFailed` in the outbox with it. It no longer counts: it comes off what's been refunded
+/// of the payment, and its order refund off the order, so the order can be refunded again.
 pub(crate) async fn failed(refund: ShopRefund, reason: String) -> laravel::Result<()> {
+    let found = ShopPayment::query()
+        .filter(
+            ShopPayment::id.eq(refund.shop_payment_id)
+                & ShopPayment::organization_id.eq(refund.organization_id),
+        )
+        .first()
+        .await?
+        .ok_or_else(|| {
+            laravel::Error::msg(format!("shop refund {}'s payment disappeared", refund.id))
+        })?;
     transaction(async move |_| {
+        let (payment, order) = lock_payment(&found).await?;
         let row = ShopRefund::id.eq(refund.id)
             & ShopRefund::organization_id.eq(refund.organization_id)
             & ShopRefund::status.ne(ShopRefundStatus::Failed);
@@ -278,17 +301,91 @@ pub(crate) async fn failed(refund: ShopRefund, reason: String) -> laravel::Resul
             last_error: &reason,
         })
         .await?;
-        if changed > 0 {
-            outbox::record(&RefundFailed {
-                id: outbox::id(),
-                order_id: refund.order_id,
-                organization_id: refund.organization_id,
-                refund_id: refund.id,
-                reason: reason.clone(),
+        if changed == 0 {
+            return Ok(());
+        }
+        update!(ShopPayment::query().filter(
+            ShopPayment::id.eq(payment.id) & ShopPayment::organization_id.eq(payment.organization_id)
+        ) {
+            refunded: payment.refunded.subtract(refund.amount).map_err(Error::from)?,
+            tax_refunded: payment.tax_refunded.subtract(refund.tax).map_err(Error::from)?,
+        })
+        .await?;
+        if let Some(order_refund) = refund.order_refund_id {
+            take_back(&order, order_refund).await?;
+        }
+        outbox::record(&RefundFailed {
+            id: outbox::id(),
+            order_id: refund.order_id,
+            organization_id: refund.organization_id,
+            refund_id: refund.id,
+            reason: reason.clone(),
+        })
+        .await
+    })
+    .await
+}
+
+/// Takes order refund `id` off `order`, locked and as it is now: what it refunded of the order
+/// and of its lines, and the statuses it moved. laravel-orders has no way to, so the shop writes
+/// them. The refund's rows and its history stay, as what was tried, and so does what it restocked,
+/// as the goods came back.
+async fn take_back(order: &Order, id: i64) -> laravel::Result<()> {
+    let organization_id = order.organization_id;
+    let Some(recorded) = OrderRefund::query()
+        .filter(OrderRefund::id.eq(id) & OrderRefund::organization_id.eq(organization_id))
+        .first()
+        .await?
+    else {
+        return Ok(());
+    };
+    let refunded_lines = OrderRefundLine::query()
+        .filter(
+            OrderRefundLine::refund_id.eq(id)
+                & OrderRefundLine::organization_id.eq(organization_id),
+        )
+        .get()
+        .await?;
+    for line in &refunded_lines {
+        update!(OrderLine::query().filter(
+            OrderLine::id.eq(line.order_line_id) & OrderLine::organization_id.eq(organization_id)
+        ) {
+            refunded_quantity -= line.quantity,
+        })
+        .await?;
+    }
+    let refunded = order
+        .refunded
+        .subtract(recorded.amount)
+        .map_err(Error::from)?;
+    let row = Order::id.eq(order.id) & Order::organization_id.eq(organization_id);
+    update!(Order::query().filter(row.clone()) {
+        refunded: refunded,
+        payment_status: if refunded.is_positive() {
+            PaymentStatus::PartlyRefunded
+        } else {
+            PaymentStatus::Paid
+        },
+        refunded_at: None::<Timestamp>,
+    })
+    .await?;
+    // Refunding what was left to ship fulfilled the order, and it's left to ship again.
+    if order.fulfilment_status == FulfilmentStatus::Fulfilled {
+        let lines = OrderLine::query()
+            .filter(
+                OrderLine::order_id.eq(order.id) & OrderLine::organization_id.eq(organization_id),
+            )
+            .get()
+            .await?;
+        let to_ship =
+            |line: &OrderLine| line.quantity - line.refunded_quantity - line.fulfilled_quantity;
+        if lines.iter().any(|line| to_ship(line) > 0) {
+            update!(Order::query().filter(row) {
+                fulfilment_status: FulfilmentStatus::Partial,
+                fulfilled_at: None::<Timestamp>,
             })
             .await?;
         }
-        Ok(())
-    })
-    .await
+    }
+    Ok(())
 }

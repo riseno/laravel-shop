@@ -1,10 +1,10 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use async_trait::async_trait;
 use laravel::time::Timestamp;
 use laravel_currency::Money;
-use laravel_orders::OrderLine;
+use laravel_orders::{OrderLine, ShippingMethod};
 
 use super::webhooks::{self, Received, Webhook};
 use super::{CheckoutRequest, GatewaySession, GatewayTax, PaymentEvent, PaymentGateway};
@@ -39,6 +39,12 @@ struct FakeState {
     paid: Vec<String>,
     taxes: HashMap<String, Vec<GatewayTax>>,
     failing: bool,
+    /// Why each refund not made yet is refused for good.
+    refusing: Option<String>,
+    /// Whether the first try at each refund fails.
+    throttling: bool,
+    /// The idempotency keys of the refunds tried once while throttling.
+    throttled: HashSet<String>,
 }
 
 /// A checkout session the fake opened, as checkout asked for it.
@@ -48,11 +54,14 @@ pub struct FakeSession {
     pub id: String,
     pub url: String,
     pub order_id: i64,
+    /// The order's number, such as `#1001`.
+    pub number: String,
     pub attempt: i64,
     /// The order's total, which the fake charges with no tax.
     pub total: Money,
     /// The order's lines: what a gateway's line items, such as Stripe's, are made of.
     pub lines: Vec<OrderLine>,
+    pub shipping: Option<ShippingMethod>,
     pub idempotency_key: String,
     pub expires_at: Timestamp,
     pub success_url: String,
@@ -149,6 +158,44 @@ impl FakeGateway {
         self.state().failing = failing;
     }
 
+    /// Refuse every refund it hasn't made yet for good, with `reason`, as Stripe refuses one of a
+    /// disputed charge, until [`allow_refunds`](Self::allow_refunds): the shop fails it and
+    /// dispatches [`RefundFailed`](crate::RefundFailed).
+    ///
+    /// ```
+    /// let gateway = laravel_shop::FakeGateway::new();
+    /// gateway.refuse_refunds("The charge was disputed");
+    /// ```
+    pub fn refuse_refunds(&self, reason: impl Into<String>) {
+        self.state().refusing = Some(reason.into());
+    }
+
+    /// Fail the first try at each refund it hasn't made yet, as Stripe does when it's asked too
+    /// often, until [`allow_refunds`](Self::allow_refunds): the shop tries it again on a later
+    /// `shop:sweep`, which [`testing::travel`](crate::testing::travel) brings forward.
+    ///
+    /// ```
+    /// let gateway = laravel_shop::FakeGateway::new();
+    /// gateway.throttle_refunds();
+    /// ```
+    pub fn throttle_refunds(&self) {
+        self.state().throttling = true;
+    }
+
+    /// Make refunds again, after [`refuse_refunds`](Self::refuse_refunds) or
+    /// [`throttle_refunds`](Self::throttle_refunds).
+    ///
+    /// ```
+    /// let gateway = laravel_shop::FakeGateway::new();
+    /// gateway.refuse_refunds("The charge was disputed");
+    /// gateway.allow_refunds();
+    /// ```
+    pub fn allow_refunds(&self) {
+        let mut state = self.state();
+        state.refusing = None;
+        state.throttling = false;
+    }
+
     /// Pay the session: send the `checkout.session.completed` webhook a payment sends, with a new
     /// event id, for its order's total. From now on, closing the session fails with
     /// [`Error::SessionPaid`], as Stripe's would.
@@ -239,9 +286,11 @@ impl PaymentGateway for FakeGateway {
             id: id.clone(),
             url: url.clone(),
             order_id: request.order.id,
+            number: request.order.number.clone(),
             attempt: request.attempt,
             total: request.order.total,
             lines: request.lines.clone(),
+            shipping: (request.order.shipping_method.as_ref()).map(|method| method.0.clone()),
             idempotency_key: request.idempotency_key.clone(),
             expires_at: request.expires_at,
             success_url: request.success_url.clone(),
@@ -302,6 +351,16 @@ impl PaymentGateway for FakeGateway {
             .find(|refund| refund.idempotency_key == idempotency_key)
         {
             return Ok(refund.id.clone());
+        }
+        if let Some(reason) = &state.refusing {
+            return Err(Error::Gateway {
+                message: reason.clone(),
+                retryable: false,
+            }
+            .into());
+        }
+        if state.throttling && state.throttled.insert(idempotency_key.to_owned()) {
+            return Err(Error::gateway("Too many requests").into());
         }
         let id = format!("re_fake_{}", state.refunds.len() + 1);
         state.refunds.push(FakeRefund {
@@ -378,5 +437,56 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn refuses_or_throttles_the_refunds_it_has_not_made() {
+        let usd = |cents| Money::of_minor(cents, "USD").unwrap();
+        let payment = ShopPayment {
+            id: 7,
+            organization_id: 0,
+            order_id: 42,
+            gateway: "fake".into(),
+            session_id: None,
+            url: None,
+            attempt: 1,
+            status: ShopPaymentStatus::Paid,
+            payment_id: Some("pi_fake_1".into()),
+            email: None,
+            total: usd(1000),
+            tax: usd(0),
+            refunded: usd(0),
+            tax_refunded: usd(0),
+            expires_at: Timestamp::UNIX_EPOCH,
+            paid_at: None,
+            created_at: Timestamp::UNIX_EPOCH,
+            updated_at: Timestamp::UNIX_EPOCH,
+            __connection: Default::default(),
+        };
+        let gateway = FakeGateway::new();
+        let made = gateway.refund(&payment, &usd(100), "made").await.unwrap();
+        let refused = |result: laravel::Result<String>| {
+            let error = result.unwrap_err();
+            let error = error.downcast_ref::<Error>().unwrap();
+            match error {
+                Error::Gateway { message, retryable } => (message.clone(), *retryable),
+                other => panic!("{other}"),
+            }
+        };
+
+        gateway.refuse_refunds("The charge was disputed");
+        let refusal = refused(gateway.refund(&payment, &usd(100), "new").await);
+        assert_eq!(refusal, ("The charge was disputed".to_owned(), false));
+        assert_eq!(
+            gateway.refund(&payment, &usd(100), "made").await.unwrap(),
+            made
+        );
+
+        gateway.allow_refunds();
+        gateway.throttle_refunds();
+        let throttled = refused(gateway.refund(&payment, &usd(100), "new").await);
+        assert_eq!(throttled, ("Too many requests".to_owned(), true));
+        assert!(gateway.refund(&payment, &usd(100), "new").await.is_ok());
+        assert_eq!(gateway.refunds().len(), 2);
     }
 }

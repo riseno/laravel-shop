@@ -52,7 +52,7 @@ pub struct ShopServiceProvider {
     #[cfg(feature = "organization")]
     organization: Option<Arc<dyn Sibling>>,
     #[cfg(feature = "invoices")]
-    invoices: laravel_invoices::InvoicesServiceProvider,
+    invoices: Option<Invoicing>,
     #[cfg(feature = "rewards")]
     rewards: Option<Rewarding>,
     gateway: Option<Arc<dyn PaymentGateway>>,
@@ -168,19 +168,36 @@ impl ShopServiceProvider {
         self
     }
 
-    /// laravel-invoices' provider. With the `invoices` feature, a paid order gets an invoice and
-    /// each refund a credit note.
+    /// laravel-invoices' provider, and the app's user type, a `U`: a paid order gets an invoice
+    /// made out to its customer, so `user.invoices()` finds it, and each refund a credit note
+    /// once its money has gone. The `invoices` feature needs it: booting fails without it.
     ///
-    /// ```
-    /// use laravel_invoices::InvoicesServiceProvider;
+    /// ```no_run
+    /// use laravel::model::model;
+    /// use laravel_invoices::{HasInvoices, InvoicesServiceProvider};
     /// use laravel_shop::ShopServiceProvider;
     ///
-    /// let provider = ShopServiceProvider::new().invoices(InvoicesServiceProvider::new());
+    /// #[model]
+    /// pub struct User {
+    ///     pub id: i64,
+    ///     pub name: String,
+    ///     pub email: String,
+    /// }
+    ///
+    /// impl HasInvoices for User {}
+    ///
+    /// let provider = ShopServiceProvider::new().invoices::<User>(InvoicesServiceProvider::new());
     /// ```
     #[cfg(feature = "invoices")]
     #[must_use]
-    pub fn invoices(mut self, invoices: laravel_invoices::InvoicesServiceProvider) -> Self {
-        self.invoices = invoices;
+    pub fn invoices<U: laravel_invoices::HasInvoices>(
+        mut self,
+        invoices: laravel_invoices::InvoicesServiceProvider,
+    ) -> Self {
+        self.invoices = Some(Invoicing {
+            provider: invoices,
+            listen: crate::integrations::invoices::register::<U>,
+        });
         self
     }
 
@@ -265,7 +282,9 @@ impl ServiceProvider for ShopServiceProvider {
         self.cart.config(config, env);
         self.orders.config(config, env);
         #[cfg(feature = "invoices")]
-        self.invoices.config(config, env);
+        if let Some(invoices) = &self.invoices {
+            invoices.provider.config(config, env);
+        }
         #[cfg(feature = "rewards")]
         if let Some(rewards) = &self.rewards {
             rewards.provider.config(config, env);
@@ -284,9 +303,9 @@ impl ServiceProvider for ShopServiceProvider {
         self.cart.register(app);
         self.orders.register(app);
         #[cfg(feature = "invoices")]
-        {
-            self.invoices.register(app);
-            crate::integrations::invoices::register(app);
+        if let Some(invoices) = &self.invoices {
+            invoices.provider.register(app);
+            (invoices.listen)(app);
         }
         #[cfg(feature = "rewards")]
         if let Some(rewards) = &self.rewards {
@@ -330,7 +349,9 @@ impl ServiceProvider for ShopServiceProvider {
         return_pages::register(app);
         models::checkout::register(app);
         app.ticks()
-            .every(1.second(), async || outbox::publish().await.map(drop))
+            .every(1.second(), async || {
+                outbox::Outbox::publish().await.map(drop)
+            })
             .name("shop:outbox");
         console::register(app);
     }
@@ -352,7 +373,28 @@ impl ServiceProvider for ShopServiceProvider {
         self.cart.boot(app).await?;
         self.orders.boot(app).await?;
         #[cfg(feature = "invoices")]
-        self.invoices.boot(app).await?;
+        {
+            let Some(invoices) = &self.invoices else {
+                return Err(Error::config(
+                    "ShopServiceProvider",
+                    "has the `invoices` feature but no invoices provider: give it .invoices::<User>(InvoicesServiceProvider::new())",
+                )
+                .into());
+            };
+            invoices.provider.boot(app).await?;
+        }
+        // With organizations, each one is its orders' seller.
+        #[cfg(all(feature = "invoices", not(feature = "organization")))]
+        {
+            let invoices = app.config().section::<laravel_invoices::InvoicesConfig>();
+            if (invoices.seller_name.as_deref()).is_none_or(|name| name.trim().is_empty()) {
+                return Err(Error::config(
+                    "INVOICES_SELLER_NAME",
+                    "isn't set, so no paid order could be invoiced: set it and the other INVOICES_SELLER_* settings to the shop's details",
+                )
+                .into());
+            }
+        }
         #[cfg(feature = "rewards")]
         {
             let Some(rewards) = &self.rewards else {
@@ -377,7 +419,7 @@ impl ServiceProvider for ShopServiceProvider {
         }
         if gateway.name() == "stripe" && config.webhook_secret.is_none() {
             return Err(Error::config(
-                "STRIPE_WEBHOOK_SECRET",
+                "SHOP_STRIPE_WEBHOOK_SECRET",
                 "isn't set, so no payment would be confirmed: give the signing secret, whsec_.., of the /shop/stripe/webhook endpoint in Stripe's dashboard",
             )
             .into());
@@ -431,6 +473,14 @@ where
     }
 }
 
+/// laravel-invoices' provider, and the listeners for the app's user type.
+#[cfg(feature = "invoices")]
+#[derive(Clone)]
+struct Invoicing {
+    provider: laravel_invoices::InvoicesServiceProvider,
+    listen: fn(&mut Registrar),
+}
+
 /// laravel-rewards' provider, the rule a paid order earns, and the listeners for the app's user
 /// type.
 #[cfg(feature = "rewards")]
@@ -446,7 +496,7 @@ struct Rewarding {
 /// | Variable | Default | What it sets |
 /// | --- | --- | --- |
 /// | `STRIPE_SECRET` | none | The secret key, `sk_..` or a restricted `rk_..`; none means the fake gateway |
-/// | `STRIPE_WEBHOOK_SECRET` | none | The webhook endpoint's signing secret, `whsec_..` |
+/// | `SHOP_STRIPE_WEBHOOK_SECRET` | none | The webhook endpoint's signing secret, `whsec_..` |
 /// | `STRIPE_WEBHOOK_TOLERANCE` | `300` | How old a signed event may be, in seconds: 1 to 3,600 |
 /// | `STRIPE_API_BASE` | `https://api.stripe.com` | For stripe-mock or a proxy |
 /// | `STRIPE_PREFIX` | none | Tags this app's sessions and idempotency keys, so apps can share an account |
@@ -476,7 +526,7 @@ pub struct ShopConfig {
     #[env("STRIPE_SECRET")]
     pub secret: Option<String>,
     /// The webhook endpoint's signing secret, `whsec_..`.
-    #[env("STRIPE_WEBHOOK_SECRET")]
+    #[env("SHOP_STRIPE_WEBHOOK_SECRET")]
     pub webhook_secret: Option<String>,
     /// How old a signed event may be: 1 to 3,600 seconds.
     #[env("STRIPE_WEBHOOK_TOLERANCE", seconds, default = 300)]

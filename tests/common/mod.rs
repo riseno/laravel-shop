@@ -178,7 +178,7 @@ async fn cluster_with(
                 .with_envs([
                     ("DATABASE_URL", url.as_str()),
                     ("DB_MAX_CONNECTIONS", "4"),
-                    ("STRIPE_WEBHOOK_SECRET", WEBHOOK_SECRET),
+                    ("SHOP_STRIPE_WEBHOOK_SECRET", WEBHOOK_SECRET),
                     ("INVOICES_SELLER_NAME", "Test Shop"),
                 ])
                 .with_envs(envs.iter().copied())
@@ -199,12 +199,37 @@ async fn cluster_with(
     }
 }
 
-fn app() -> ApplicationBuilder {
-    Application::configure().for_testing(env!("CARGO_MANIFEST_DIR"))
+/// Boot one instance as [`cluster`] makes them, with the settings `envs` names too, on no
+/// database: what its providers' boot checks say.
+pub async fn boot_with_env(envs: &[(&str, &str)]) -> laravel::Result<()> {
+    let provider = features(ShopServiceProvider::new().gateway(FakeGateway::new()));
+    app()
+        .with_envs([
+            ("SHOP_STRIPE_WEBHOOK_SECRET", WEBHOOK_SECRET),
+            ("INVOICES_SELLER_NAME", "Test Shop"),
+        ])
+        .with_envs(envs.iter().copied())
+        .with_providers(|providers| {
+            providers.add(provider);
+        })
+        .create()
+        .boot()
+        .await
 }
 
-/// The providers the `organization` and `rewards` features need, for the test user.
+/// An app with the test file's own `#[listener]`s.
+fn app() -> ApplicationBuilder {
+    Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_events(|events, _| {
+            events.discover(env!("CARGO_CRATE_NAME"));
+        })
+}
+
+/// The providers the `organization`, `invoices` and `rewards` features need, for the test user.
 fn features(provider: ShopServiceProvider) -> ShopServiceProvider {
+    #[cfg(feature = "invoices")]
+    let provider = provider.invoices::<User>(laravel_invoices::InvoicesServiceProvider::new());
     #[cfg(feature = "organization")]
     let provider =
         provider.organization(laravel_organization::OrganizationServiceProvider::<User>::new());
@@ -217,12 +242,13 @@ fn features(provider: ShopServiceProvider) -> ShopServiceProvider {
     provider
 }
 
-/// The app's customer, for the `organization` and `rewards` features.
-#[cfg(any(feature = "organization", feature = "rewards"))]
+/// The app's customer, for the `organization`, `invoices` and `rewards` features.
+#[cfg(any(feature = "organization", feature = "invoices", feature = "rewards"))]
 #[laravel::model::model]
 #[derive(laravel::auth::Authenticatable)]
 pub struct User {
     pub id: i64,
+    pub name: String,
     pub email: String,
     #[serde(skip)]
     pub password: laravel::hash::PasswordHash,
@@ -232,6 +258,9 @@ pub struct User {
 
 #[cfg(feature = "organization")]
 impl laravel_organization::HasOrganizations for User {}
+
+#[cfg(feature = "invoices")]
+impl laravel_invoices::HasInvoices for User {}
 
 #[cfg(feature = "rewards")]
 impl laravel_rewards::HasPoints for User {}
@@ -249,8 +278,8 @@ pub async fn per_dollar(n: usize) -> Cluster {
     .await
 }
 
-/// A new customer's id, in a users table like the app's.
-#[cfg(feature = "rewards")]
+/// A new customer's id, in a users table like the app's, named as `email` before its `@`.
+#[cfg(any(feature = "invoices", feature = "rewards"))]
 pub async fn customer(email: &str) -> laravel::Result<i64> {
     let connection = db::default_connection()?;
     if !connection.schema().has_table("users").await? {
@@ -258,6 +287,7 @@ pub async fn customer(email: &str) -> laravel::Result<i64> {
             .schema()
             .create("users", |table| {
                 table.id();
+                table.string("name");
                 table.string("email");
                 table.string("password");
                 table.string("remember_token").nullable();
@@ -265,7 +295,10 @@ pub async fn customer(email: &str) -> laravel::Result<i64> {
             .await?;
     }
     db::table("users")
-        .insert_get_id(db::values! { email: email, password: "unused" }, "id")
+        .insert_get_id(
+            db::values! { name: email.split('@').next(), email: email, password: "unused" },
+            "id",
+        )
         .await
 }
 
@@ -351,18 +384,49 @@ pub async fn recorded<E: OrderEvent + DeserializeOwned>() -> laravel::Result<Vec
         .collect()
 }
 
-/// Every waiting order event published, as the `orders:outbox` tick does, or the first
-/// listener's error: the outbox keeps it on the row and carries on.
+/// Every waiting order and shop event published, as the `orders:outbox` and `shop:outbox` ticks
+/// do, or the first listener's error: each outbox keeps it on the row and carries on.
 pub async fn delivered() -> laravel::Result<()> {
     Outbox::publish().await?;
-    let errors: Vec<String> = db::table("orders_outbox")
-        .filter(col("last_error").is_not_null())
-        .pluck("last_error")
-        .await?;
-    match errors.into_iter().next() {
-        Some(error) => Err(laravel::Error::msg(error)),
-        None => Ok(()),
+    laravel_shop::Outbox::publish().await?;
+    for outbox in ["orders_outbox", "shop_outbox"] {
+        let errors: Vec<String> = db::table(outbox)
+            .filter(col("last_error").is_not_null())
+            .pluck("last_error")
+            .await?;
+        if let Some(error) = errors.into_iter().next() {
+            return Err(laravel::Error::msg(error));
+        }
     }
+    Ok(())
+}
+
+/// The refund failed by the gateway, twice, and the shop's outbox published: then its
+/// `RefundFailed` heard again.
+#[cfg(feature = "stripe")]
+pub async fn failed(shop: &Cluster, refund: &ShopRefund) {
+    for _ in 0..2 {
+        (shop.apps[0]
+            .stripe_webhook(StripeEvent::refund_failed(refund))
+            .await)
+            .assert_ok();
+    }
+    shop.apps[0].tick("shop:outbox").await.unwrap();
+    shop.on(0, async || -> laravel::Result<()> {
+        let payloads: Vec<String> = db::table("shop_outbox")
+            .filter(col("name").eq("RefundFailed"))
+            .pluck("payload")
+            .await?;
+        for payload in payloads {
+            laravel::event::dispatch(serde_json::from_str::<laravel_shop::RefundFailed>(
+                &payload,
+            )?)
+            .await?;
+        }
+        Ok(())
+    })
+    .await
+    .unwrap();
 }
 
 /// Every paid and refunded event heard again, as when a server stops before the outbox marks it
@@ -426,7 +490,8 @@ pub fn from_now(seconds: i64) -> Timestamp {
 }
 
 /// The order's rows of `table`, by its `key` column, to move their times. The shop's clock is
-/// the database's, which a test can't travel, so moving a time is the one write a test makes.
+/// the database's, and `laravel_shop::testing::travel` moves only its leases and retries, so
+/// moving an expiry is the one write a test makes.
 pub fn rows(table: &str, key: &str, order: &Order) -> db::Builder {
     db::table(table)
         .filter(col(key).eq(order.id) & col("organization_id").eq(order.organization_id))

@@ -7,11 +7,11 @@ use laravel::container::Registrar;
 use laravel::db::{self, col, values};
 use laravel::event::Event;
 use laravel::model::{create, update};
-use laravel_cart::{Cart, Checkout};
+use laravel_cart::{Cart, CartError as _, Checkout};
 use laravel_currency::Money;
 use laravel_orders::{Inbox, NewOrder, Order, OrderCancelled, PaymentStatus};
 
-use crate::integrations::organization::in_organization;
+use crate::integrations::organization::{check_current, current_organization, in_organization};
 use crate::models::clock;
 use crate::payments::gateway;
 use crate::{
@@ -38,8 +38,9 @@ const LONGEST: i64 = 24 * 60 * 60 - STALE;
 impl Shop {
     /// Places the cart's order through laravel-orders, which closes the cart, and opens a checkout
     /// session for it with the gateway's tax: Stripe Checkout with Stripe Tax. The same cart
-    /// checked out again, from a double click, a second tab or a second server, gets the same
-    /// order and session.
+    /// checked out again, from a double click or a second server, gets the same order and
+    /// session. So does a signed-in customer's empty cart, as a second tab's is once the first
+    /// checked out, while the order of their latest checkout is still to pay.
     ///
     /// ```no_run
     /// use laravel_cart::Cart;
@@ -66,9 +67,11 @@ impl Shop {
     /// # Errors
     ///
     /// [`Error::Invalid`](crate::Error::Invalid) for a paid order, laravel-orders' `Cancelled`
-    /// for one cancelled or past its time to pay, and [`Error::Gateway`](crate::Error::Gateway)
-    /// when the gateway can't open a session: call it again.
+    /// for one cancelled or past its time to pay, its `NotFound` for another organization's, and
+    /// [`Error::Gateway`](crate::Error::Gateway) when the gateway can't open a session: call it
+    /// again.
     pub async fn resume(order: &Order) -> laravel::Result<ShopCheckout> {
+        check_current(order)?;
         open(
             Order::find_by_number(&order.number).await?,
             "Shop::resume(&order)",
@@ -121,10 +124,11 @@ impl<'a> IntoFuture for PendingShopCheckout<'a> {
 
     /// # Errors
     ///
-    /// laravel-cart's and laravel-orders' errors when the order can't be placed, such as `Empty`
-    /// for an empty cart or `PricesChanged`, [`Error::Gateway`](crate::Error::Gateway) when the
-    /// gateway can't open a session, which [`Shop::resume`] tries again, and
-    /// [`Error::Invalid`](crate::Error::Invalid) once the cart's order is paid.
+    /// laravel-cart's and laravel-orders' errors when the order can't be placed, such as
+    /// `PricesChanged`, or `Empty` for an empty cart whose customer has no order still to pay,
+    /// [`Error::Gateway`](crate::Error::Gateway) when the gateway can't open a session, which
+    /// [`Shop::resume`] tries again, and [`Error::Invalid`](crate::Error::Invalid) once the cart's
+    /// order is paid.
     fn into_future(self) -> Self::IntoFuture {
         Box::pin(async move {
             let email = self.email;
@@ -141,10 +145,15 @@ impl<'a> IntoFuture for PendingShopCheckout<'a> {
                 })
                 .await;
             // The cart's checked out already, by a double click or another server: its order.
+            // A second tab's cart is a new one, empty: its customer's order still to pay.
             let order = match placed {
                 Ok(order) => order,
                 Err(error) => match Order::for_cart(self.cart).await? {
                     Some(order) => order,
+                    None if error.is_empty() => match waiting(self.cart).await? {
+                        Some(order) => order,
+                        None => return Err(error),
+                    },
                     None => return Err(error),
                 },
             };
@@ -184,9 +193,11 @@ impl<'a> IntoFuture for PendingShopCancel<'a> {
     /// [`Error::SessionPaid`](crate::Error::SessionPaid) when the session was just paid, so the
     /// order wasn't cancelled, [`Error::Invalid`](crate::Error::Invalid) for a paid order,
     /// [`Error::Gateway`](crate::Error::Gateway) when the gateway can't close the session, and
-    /// laravel-orders' errors, such as `Cancelled` once it's cancelled.
+    /// laravel-orders' errors, such as `Cancelled` once it's cancelled or `NotFound` for another
+    /// organization's order.
     fn into_future(self) -> Self::IntoFuture {
         Box::pin(async move {
+            check_current(self.order)?;
             if self.order.payment_status != PaymentStatus::Pending {
                 return Err(Error::Invalid {
                     reason: "This order has been paid: refund it instead.".into(),
@@ -201,6 +212,45 @@ impl<'a> IntoFuture for PendingShopCancel<'a> {
                 None => cancel.await,
             }
         })
+    }
+}
+
+/// Whether the order is past its time to pay, so expired, though `orders:expire` hasn't run yet.
+async fn overdue(order: &Order) -> laravel::Result<bool> {
+    Order::query()
+        .filter(
+            Order::id.eq(order.id)
+                & Order::organization_id.eq(order.organization_id)
+                & Order::expires_at.expr().le(clock::now()?),
+        )
+        .exists()
+        .await
+}
+
+/// The order of the cart's customer's latest checkout in the current organization, with its
+/// lines, while it's still to pay. A guest's closed cart can't be found again.
+async fn waiting(cart: &Cart) -> laravel::Result<Option<Order>> {
+    let Some(customer) = &cart.user_id else {
+        return Ok(None);
+    };
+    let latest = Order::query()
+        .filter(
+            Order::organization_id.eq(current_organization())
+                & Order::customer_id.eq(customer.as_str())
+                & Order::cart_id.is_not_null(),
+        )
+        .order_by(Order::id.desc())
+        .first()
+        .await?;
+    match latest {
+        Some(order)
+            if order.payment_status == PaymentStatus::Pending
+                && !order.is_cancelled()
+                && !overdue(&order).await? =>
+        {
+            Order::find_for(customer, order.id).await.map(Some)
+        }
+        _ => Ok(None),
     }
 }
 
@@ -219,16 +269,7 @@ async fn open(order: Order, call: &str) -> laravel::Result<ShopCheckout> {
     if order.payment_status != PaymentStatus::Pending {
         return Err(paid());
     }
-    // An order past its time to pay is expired, though `orders:expire` hasn't run yet.
-    let overdue = Order::query()
-        .filter(
-            Order::id.eq(order.id)
-                & Order::organization_id.eq(order.organization_id)
-                & Order::expires_at.expr().le(clock::now()?),
-        )
-        .exists()
-        .await?;
-    if order.is_cancelled() || overdue {
+    if order.is_cancelled() || overdue(&order).await? {
         return Err(laravel_orders::Error::Cancelled.into());
     }
     let mut payment = match ShopPayment::for_order(&order).await? {

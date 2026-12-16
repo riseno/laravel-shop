@@ -9,7 +9,8 @@ use laravel::time::Timestamp;
 use laravel_currency::{Money, Rounding};
 use laravel_orders::{Order, OrderError};
 
-use crate::integrations::organization::{in_organization, unscoped};
+use crate::events::{RefundSent, outbox};
+use crate::integrations::organization::{check_current, in_organization, unscoped};
 use crate::models::clock;
 use crate::payments::{LEASE, backoff, gateway, settle};
 use crate::{
@@ -29,8 +30,10 @@ impl Shop {
     ///
     /// The refund is recorded first, then sent. When the gateway doesn't take it, it comes back
     /// [`Pending`](ShopRefundStatus::Pending), and `shop:sweep` sends it again. When the gateway
-    /// refuses it for good, as Stripe does a refund of a disputed charge, it comes back
-    /// [`Failed`](ShopRefundStatus::Failed), with [`RefundFailed`](crate::RefundFailed).
+    /// refuses it for good, as Stripe does a refund of a disputed charge, or fails it later, it's
+    /// [`Failed`](ShopRefundStatus::Failed), with [`RefundFailed`](crate::RefundFailed): it no
+    /// longer counts, and the order can be refunded again for it. With the `invoices` feature,
+    /// its credit note is issued once the gateway has taken it.
     ///
     /// ```no_run
     /// use laravel_shop::prelude::*;
@@ -42,7 +45,8 @@ impl Shop {
     ///
     /// # Errors
     ///
-    /// - laravel-orders' `NotPaid` when the order hasn't been paid through the shop.
+    /// - laravel-orders' `NotPaid` when the order hasn't been paid through the shop, and its
+    ///   `NotFound` when it's another organization's.
     /// - Its `RefundTooLarge` when it's more than is left, whose `refundable` is what's left of
     ///   the payment, tax included.
     /// - Its `Invalid` or `LineNotFound` when the lines, the amount or the reason can't be
@@ -151,6 +155,7 @@ impl<'a> IntoFuture for PendingShopRefund<'a> {
             reason,
         } = self;
         Box::pin(async move {
+            check_current(target)?;
             let paid = ShopPayment::for_order(target)
                 .await?
                 .filter(|payment| payment.status == ShopPaymentStatus::Paid)
@@ -373,13 +378,30 @@ async fn send(id: i64, organization_id: i64) -> laravel::Result<bool> {
         .refund(&payment, &refund.amount, &key)
         .await
     {
+        // `RefundSent` once, with the change: the credit note waits for the money to go.
         Ok(gateway_refund_id) => {
-            row.update(values! {
-                status: ShopRefundStatus::Refunded,
-                gateway_refund_id: gateway_refund_id,
-                last_error: None::<String>,
-                locked_until: None::<Timestamp>,
-                updated_at: laravel::now(),
+            transaction(async |_| {
+                let sent = row
+                    .clone()
+                    .filter(col("status").eq(ShopRefundStatus::Pending))
+                    .update(values! {
+                        status: ShopRefundStatus::Refunded,
+                        gateway_refund_id: gateway_refund_id.clone(),
+                        last_error: None::<String>,
+                        locked_until: None::<Timestamp>,
+                        updated_at: laravel::now(),
+                    })
+                    .await?;
+                if sent == 0 {
+                    return Ok(());
+                }
+                outbox::record(&RefundSent {
+                    id: outbox::id(),
+                    order_id: refund.order_id,
+                    organization_id,
+                    refund_id: id,
+                })
+                .await
             })
             .await?;
             Ok(true)
@@ -449,8 +471,7 @@ pub(crate) async fn send_due() -> laravel::Result<u64> {
 
 #[cfg(test)]
 mod tests {
-    use laravel::db::{col, values};
-    use laravel::time::Timestamp;
+    use laravel::time::{Timestamp, ToSpan};
 
     use super::*;
     use crate::common::{checkout, cluster, refunds, session_id, usd};
@@ -462,7 +483,7 @@ mod tests {
             let checkout = checkout(1).await;
             shop.gateway.pay(&session_id(&checkout)).await.unwrap();
             // As a crash between the commit and the send leaves one.
-            let fresh = create!(ShopRefund {
+            create!(ShopRefund {
                 organization_id: checkout.payment.organization_id,
                 order_id: checkout.payment.order_id,
                 shop_payment_id: checkout.payment.id,
@@ -474,11 +495,7 @@ mod tests {
             .await
             .unwrap();
             assert_eq!(send_due().await.unwrap(), 0);
-            db::table("shop_refunds")
-                .filter(col("id").eq(fresh.id) & col("organization_id").eq(fresh.organization_id))
-                .update(values! { created_at: clock::later(-LEASE - 1).unwrap() })
-                .await
-                .unwrap();
+            crate::testing::travel(1.minute()).await.unwrap();
             assert_eq!(send_due().await.unwrap(), 1);
             assert_eq!(
                 refunds(&checkout.order).await[0].status,

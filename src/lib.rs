@@ -18,6 +18,7 @@ mod common;
 
 pub use async_trait::async_trait;
 pub use error::{Error, ShopError};
+pub use events::outbox::Outbox;
 pub use events::{OrderPaidLate, RefundFailed};
 #[cfg(feature = "stripe")]
 pub use integrations::stripe::sign as sign_stripe_webhook;

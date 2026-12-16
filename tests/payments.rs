@@ -6,9 +6,8 @@
 mod common;
 
 use common::{JustPaid, checkout, payment, recorded, refunds, reload, session_id, usd};
-use laravel::db::{self, values};
+use laravel::db::values;
 use laravel::testing::prelude::*;
-use laravel::time::Timestamp;
 use laravel_orders::{OrderAction, OrderPaid, PaymentStatus};
 use laravel_shop::prelude::*;
 use laravel_shop::testing::{SendsStripeWebhooks, StripeEvent};
@@ -88,6 +87,31 @@ async fn records_the_gateways_tax_and_pays_the_order_before_it_once() {
 }
 
 #[tokio::test]
+async fn pays_the_latest_checkout_of_the_order_an_http_test_has() {
+    let shop = common::cluster(1).await;
+    let order = shop
+        .on(0, async || {
+            let first = checkout(1).await;
+            (common::rows("shop_payments", "order_id", &first.order))
+                .update(values! { expires_at: common::from_now(-60) })
+                .await
+                .unwrap();
+            Shop::resume(&first.order).await.unwrap().order
+        })
+        .await;
+    (shop.apps[0]
+        .stripe_webhook(StripeEvent::paid(&order).tax(usd("3.04")))
+        .await)
+        .assert_json_path("result", "Handled");
+    shop.on(0, async || {
+        let payment = payment(&order).await;
+        payment.assert_paid();
+        assert_eq!((payment.attempt, payment.total), (2, usd("41.04")));
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn a_refund_heard_before_its_payment_waits_for_the_sweep() {
     let shop = common::cluster(1).await;
     let checkout = shop.on(0, async || checkout(1).await).await;
@@ -98,11 +122,7 @@ async fn a_refund_heard_before_its_payment_waits_for_the_sweep() {
         .assert_see("Deferred");
     shop.on(0, async || {
         shop.gateway.pay(&session_id(&checkout)).await.unwrap();
-        // Past its backoff.
-        db::table("shop_webhooks")
-            .update(values! { locked_until: None::<Timestamp> })
-            .await
-            .unwrap();
+        laravel_shop::testing::travel(1.hour()).await.unwrap();
     })
     .await;
     shop.apps[0].command("shop:sweep").await.assert_successful();
@@ -360,7 +380,7 @@ async fn records_a_dashboard_refund_once_and_the_shops_own_not_at_all() {
 }
 
 #[tokio::test]
-async fn fails_a_refund_once_and_keeps_the_orders() {
+async fn takes_a_failed_refund_off_the_payment_and_the_order_once() {
     let shop = common::cluster(1).await;
     let (mut order, events) = shop
         .on(0, async || {
@@ -391,7 +411,22 @@ async fn fails_a_refund_once_and_keeps_the_orders() {
             (refunds[0].status, refunds[0].last_error.as_deref()),
             (ShopRefundStatus::Failed, Some("declined"))
         );
+        let paid = payment(&order).await;
+        assert_eq!((paid.refunded, paid.tax_refunded), (usd("0"), usd("0")));
+        let mut order = reload(&order).await;
+        assert_eq!(
+            (order.payment_status, order.refunded, order.refunded_at),
+            (PaymentStatus::Paid, usd("0"), None)
+        );
+        assert!(order.lines.iter().all(|line| line.refunded_quantity == 0));
         assert_eq!(order.refunds().await.unwrap().len(), 1);
+
+        let again = Shop::refund(&mut order).all().await.unwrap();
+        assert_eq!(
+            (again.status, again.amount),
+            (ShopRefundStatus::Refunded, usd("38.00"))
+        );
+        assert_eq!(reload(&order).await.payment_status, PaymentStatus::Refunded);
     })
     .await;
     let [failed] = events.dispatched::<RefundFailed>().try_into().unwrap();
@@ -419,7 +454,8 @@ async fn delivers_the_shops_events_from_another_server_when_one_goes_down() {
         .stripe_webhook(StripeEvent::refund_failed(&late))
         .await)
         .assert_ok();
-    // Server 0 goes down before its tick publishes either event.
+    // Server 0 goes down before its tick publishes any event: the late payment, its refund
+    // going, and its failure.
 
     let events = shop
         .on(1, async || {
@@ -428,7 +464,7 @@ async fn delivers_the_shops_events_from_another_server_when_one_goes_down() {
                 .only::<RefundFailed>()
         })
         .await;
-    (shop.apps[1].command("shop:sweep").await).assert_error_output_contains("published 2 events");
+    (shop.apps[1].command("shop:sweep").await).assert_error_output_contains("published 3 events");
     (shop.apps[1].command("shop:sweep").await).assert_error_output_contains("published 0 events");
     let [paid_late] = events.dispatched::<OrderPaidLate>().try_into().unwrap();
     let [failed] = events.dispatched::<RefundFailed>().try_into().unwrap();
@@ -580,14 +616,15 @@ async fn sends_each_event_through_the_webhook_with_the_apps_prefix() {
     handled(StripeEvent::expired(&other)).await;
 
     shop.on(0, async || {
+        // The dashboard's refund, as the failed one no longer counts.
         let paid = payment(&checkout.order).await;
         assert_eq!(
             (paid.status, paid.tax, paid.refunded, paid.tax_refunded),
             (
                 ShopPaymentStatus::Paid,
                 usd("3.04"),
-                usd("20.52"),
-                usd("1.52")
+                usd("10.26"),
+                usd("0.76")
             )
         );
         let made: Vec<_> = refunds(&checkout.order)

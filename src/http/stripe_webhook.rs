@@ -21,7 +21,7 @@ pub(crate) async fn stripe_webhook(
 ) -> laravel::Result<Json<Value>> {
     let secret = config.webhook_secret.as_deref().ok_or_else(|| {
         Error::config(
-            "STRIPE_WEBHOOK_SECRET",
+            "SHOP_STRIPE_WEBHOOK_SECRET",
             "isn't set: give the signing secret, whsec_.., of the /shop/stripe/webhook endpoint in Stripe's dashboard",
         )
     })?;

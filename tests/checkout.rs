@@ -3,10 +3,12 @@
 
 mod common;
 
-use common::{JustPaid, from_now, rows, session_id, shirts};
+use common::{JustPaid, from_now, rows, session_id, shirts, usd};
 use laravel::db::values;
 use laravel::testing::prelude::*;
 use laravel::time::Timestamp;
+use laravel_cart::{Cart, CartError as _};
+use laravel_orders::prelude::{NewLine, NewOrder, ShippingMethod};
 use laravel_orders::{Order, Outbox};
 use laravel_shop::prelude::*;
 
@@ -92,6 +94,31 @@ async fn places_one_order_with_one_session_however_often_its_cart_checks_out() {
 }
 
 #[tokio::test]
+async fn the_fake_checkout_page_shows_the_order_by_its_number_with_its_shipping() {
+    let shop = common::cluster(1).await;
+    let (order, session) = shop
+        .on(0, async || {
+            let order = NewOrder::new()
+                .line(NewLine::new("Mug", usd("8.50")).quantity(2))
+                .shipping(ShippingMethod::new("Express", usd("4.99")));
+            let order = Order::place(order).await.unwrap();
+            let checkout = Shop::resume(&order).await.unwrap();
+            (order, session_id(&checkout))
+        })
+        .await;
+    (shop.apps[0]
+        .get(format!("/shop/fake-checkout/{session}"))
+        .await)
+        .assert_ok()
+        .assert_see(&format!("Order {}.", order.number))
+        .assert_see_in_order(&[
+            &format!("2 × Mug</td><td>{}", usd("17.00")),
+            &format!("Express</td><td>{}", usd("4.99")),
+            &format!("Total</th><th>{}", usd("21.99")),
+        ]);
+}
+
+#[tokio::test]
 async fn one_cart_checked_out_at_once_on_two_servers_gets_one_order_and_one_session() {
     let shop = common::cluster(2).await;
     let cart = shop.on(0, async || shirts(42).await).await;
@@ -111,6 +138,34 @@ async fn one_cart_checked_out_at_once_on_two_servers_gets_one_order_and_one_sess
     }
     assert_eq!(shop.gateway.sessions().len(), 1);
     assert_eq!(shop.on(1, async || counts(order).await).await, (1, 1));
+}
+
+#[tokio::test]
+async fn a_second_tab_gets_the_order_its_customer_has_still_to_pay() {
+    let shop = common::cluster(1).await;
+    shop.on(0, async || {
+        let assert_empty = async |user: i64| {
+            let cart = Cart::for_user(user).await.unwrap();
+            let error = Shop::checkout(&cart).await.unwrap_err();
+            assert!(error.is_empty(), "{error}");
+        };
+        let first = Shop::checkout(&shirts(42).await).await.unwrap();
+        // The first tab's checkout closed the cart: the second's is a new one, empty.
+        let second = Shop::checkout(&Cart::for_user(42).await.unwrap())
+            .await
+            .unwrap();
+        assert_eq!((second.order.id, &second.url), (first.order.id, &first.url));
+        assert_eq!(shop.gateway.sessions().len(), 1);
+        assert_eq!(counts(&first.order).await, (1, 1));
+        assert_empty(7).await;
+
+        first.order.expire_now().await.unwrap();
+        assert_empty(42).await;
+        let paid = Shop::checkout(&shirts(42).await).await.unwrap();
+        shop.gateway.pay(&session_id(&paid)).await.unwrap();
+        assert_empty(42).await;
+    })
+    .await;
 }
 
 #[tokio::test]

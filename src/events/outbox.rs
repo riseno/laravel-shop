@@ -6,7 +6,8 @@
 use laravel::db::{self, col, values};
 use serde::Serialize;
 
-use super::{OrderPaidLate, RefundFailed};
+use super::{OrderPaidLate, RefundFailed, RefundSent};
+use crate::integrations::organization::in_organization;
 use crate::models::clock;
 
 const OUTBOX: &str = "shop_outbox";
@@ -19,6 +20,9 @@ pub(crate) trait ShopEvent: Serialize {
     const NAME: &'static str;
 
     fn id(&self) -> &str;
+
+    /// The organization its listeners hear it in.
+    fn organization_id(&self) -> i64;
 }
 
 impl ShopEvent for OrderPaidLate {
@@ -27,6 +31,22 @@ impl ShopEvent for OrderPaidLate {
     fn id(&self) -> &str {
         &self.id
     }
+
+    fn organization_id(&self) -> i64 {
+        self.organization_id
+    }
+}
+
+impl ShopEvent for RefundSent {
+    const NAME: &'static str = "RefundSent";
+
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    fn organization_id(&self) -> i64 {
+        self.organization_id
+    }
 }
 
 impl ShopEvent for RefundFailed {
@@ -34,6 +54,10 @@ impl ShopEvent for RefundFailed {
 
     fn id(&self) -> &str {
         &self.id
+    }
+
+    fn organization_id(&self) -> i64 {
+        self.organization_id
     }
 }
 
@@ -62,48 +86,69 @@ struct Row {
     payload: String,
 }
 
-/// Publish every event that's waiting, oldest first, and return how many were. Safe on every
-/// server at once: each row is claimed by one conditional update. A listener's failure is kept on
-/// the row, which is published again after the lease.
-pub(crate) async fn publish() -> laravel::Result<u64> {
-    let mut published = 0;
-    loop {
-        let rows: Vec<Row> = db::table(OUTBOX)
-            .select(["id", "name", "payload"])
-            .filter(col("published_at").is_null())
-            .filter(col("locked_until").is_null() | col("locked_until").le(clock::now()?))
-            .order_by("id")
-            .limit(100)
-            .get()
-            .await?;
-        if rows.is_empty() {
-            return Ok(published);
-        }
-        let mut claimed_any = false;
-        for row in rows {
-            if !claim(row.id).await? {
-                continue;
+/// The shop's outbox: its events waiting to be published, and the publisher. The provider's
+/// `shop:outbox` tick publishes every second, so an application calls it in a test, after
+/// laravel-orders' `Outbox::publish()`, to hear a refund's credit note or `RefundFailed` there
+/// and then.
+///
+/// ```no_run
+/// # async fn example() -> laravel::Result<()> {
+/// laravel_orders::Outbox::publish().await?;
+/// laravel_shop::Outbox::publish().await?;
+/// # Ok(()) }
+/// ```
+pub struct Outbox;
+
+impl Outbox {
+    /// Publish every event that's waiting, oldest first, and return how many were. Safe on every
+    /// server at once: each row is claimed by one conditional update.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the database can't be read or written. A listener's failure is kept on the
+    /// row, which is published again after the lease, and doesn't stop the others.
+    pub async fn publish() -> laravel::Result<u64> {
+        let mut published = 0;
+        loop {
+            let rows: Vec<Row> = db::table(OUTBOX)
+                .select(["id", "name", "payload"])
+                .filter(col("published_at").is_null())
+                .filter(col("locked_until").is_null() | col("locked_until").le(clock::now()?))
+                .order_by("id")
+                .limit(100)
+                .get()
+                .await?;
+            if rows.is_empty() {
+                return Ok(published);
             }
-            claimed_any = true;
-            match dispatch(&row.name, &row.payload).await {
-                Ok(()) => {
-                    db::table(OUTBOX)
-                        .filter(col("id").eq(row.id))
-                        .update(values! { published_at: clock::now()?, last_error: None::<String> })
-                        .await?;
-                    published += 1;
+            let mut claimed_any = false;
+            for row in rows {
+                if !claim(row.id).await? {
+                    continue;
                 }
-                Err(error) => {
-                    tracing::warn!(event = row.name, %error, "A shop event's listener failed");
-                    db::table(OUTBOX)
-                        .filter(col("id").eq(row.id))
-                        .update(values! { last_error: error.to_string() })
-                        .await?;
+                claimed_any = true;
+                match dispatch(&row.name, &row.payload).await {
+                    Ok(()) => {
+                        db::table(OUTBOX)
+                            .filter(col("id").eq(row.id))
+                            .update(
+                                values! { published_at: clock::now()?, last_error: None::<String> },
+                            )
+                            .await?;
+                        published += 1;
+                    }
+                    Err(error) => {
+                        tracing::warn!(event = row.name, %error, "A shop event's listener failed");
+                        db::table(OUTBOX)
+                            .filter(col("id").eq(row.id))
+                            .update(values! { last_error: error.to_string() })
+                            .await?;
+                    }
                 }
             }
-        }
-        if !claimed_any {
-            return Ok(published);
+            if !claimed_any {
+                return Ok(published);
+            }
         }
     }
 }
@@ -121,20 +166,40 @@ async fn claim(id: i64) -> laravel::Result<bool> {
 /// Dispatch a row's event by its name.
 async fn dispatch(name: &str, payload: &str) -> laravel::Result<()> {
     match name {
-        OrderPaidLate::NAME => {
-            laravel::event::dispatch(serde_json::from_str::<OrderPaidLate>(payload)?).await
-        }
-        RefundFailed::NAME => {
-            laravel::event::dispatch(serde_json::from_str::<RefundFailed>(payload)?).await
-        }
+        OrderPaidLate::NAME => dispatch_in_organization::<OrderPaidLate>(payload).await,
+        RefundSent::NAME => dispatch_in_organization::<RefundSent>(payload).await,
+        RefundFailed::NAME => dispatch_in_organization::<RefundFailed>(payload).await,
         other => Err(laravel::Error::msg(format!(
             "the shop's outbox has an event it doesn't know: `{other}`, so a newer version of the package wrote it: deploy that version on every server"
         ))),
     }
 }
 
+/// Dispatch the event in `payload` with its organization current. One whose organization is
+/// gone has no one to hear it.
+async fn dispatch_in_organization<E>(payload: &str) -> laravel::Result<()>
+where
+    E: ShopEvent + serde::de::DeserializeOwned + Send + Sync + 'static,
+{
+    let event: E = serde_json::from_str(payload)?;
+    let organization = event.organization_id();
+    if in_organization(organization, || laravel::event::dispatch(event))
+        .await?
+        .is_none()
+    {
+        tracing::warn!(
+            organization,
+            event = E::NAME,
+            "A shop event's organization is gone, so no one heard it"
+        );
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
+    use laravel::time::ToSpan;
+
     use super::*;
     use crate::common::{cluster, usd};
 
@@ -168,10 +233,10 @@ mod tests {
         })
         .await;
         let published = shop
-            .race(4, |_| Box::pin(async { publish().await.unwrap() }))
+            .race(4, |_| Box::pin(async { Outbox::publish().await.unwrap() }))
             .await;
         assert_eq!(published.iter().sum::<u64>(), 4);
-        shop.on(1, async || assert_eq!(publish().await.unwrap(), 0))
+        shop.on(1, async || assert_eq!(Outbox::publish().await.unwrap(), 0))
             .await;
     }
 
@@ -188,15 +253,12 @@ mod tests {
         shop.on(1, async || {
             let events = laravel::event::fake().only::<RefundFailed>();
             assert_eq!(
-                publish().await.unwrap(),
+                Outbox::publish().await.unwrap(),
                 0,
                 "the lease is the dead server's"
             );
-            db::table(OUTBOX)
-                .update(values! { locked_until: clock::later(-1).unwrap() })
-                .await
-                .unwrap();
-            assert_eq!(publish().await.unwrap(), 1);
+            crate::testing::travel(1.minute()).await.unwrap();
+            assert_eq!(Outbox::publish().await.unwrap(), 1);
             let [delivered] = events.dispatched::<RefundFailed>().try_into().unwrap();
             assert_eq!(*delivered, event);
         })

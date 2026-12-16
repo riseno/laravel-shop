@@ -10,9 +10,7 @@ use common::{
     Cluster, customer, delivered, delivered_again, payment, per_dollar, points, recorded, refunds,
     reload, shirts, usd,
 };
-use laravel::db::{self, values};
 use laravel::testing::prelude::*;
-use laravel::time::Timestamp;
 use laravel_invoices::{Invoice, InvoiceKind};
 use laravel_orders::{Order, OrderPaid};
 use laravel_shop::PendingShopRefund;
@@ -93,10 +91,7 @@ async fn takes_the_journey_once_on_three_servers_whatever_stripe_sends() {
     let paid_again = StripeEvent::paid(&checkout).tax(usd("3.04"));
     sent_twice(&shop, &[paid, paid_again, dashboard]).await;
     shop.on(0, async || {
-        // Past its backoff.
-        let backoff =
-            db::table("shop_webhooks").update(values! { locked_until: None::<Timestamp> });
-        backoff.await.unwrap();
+        laravel_shop::testing::travel(1.hour()).await.unwrap();
     })
     .await;
     shop.race(3, |i| {
@@ -181,7 +176,9 @@ async fn takes_the_journey_once_on_three_servers_whatever_stripe_sends() {
 
         let invoices = Invoice::query().filter(Invoice::kind.eq(InvoiceKind::Invoice));
         let [invoice]: [Invoice; 1] = invoices.get().await?.try_into().unwrap();
-        let notes: Vec<Invoice> = invoice.credit_notes().order_by(Invoice::id).get().await?;
+        let mut notes = invoice.credit_notes().get().await?;
+        // By refund, as the servers credit each refund as its event comes, in no set order.
+        notes.sort_by_key(|note| note.source_id);
         let credited: Vec<Money> = notes.iter().map(|note| note.total).collect();
         assert_eq!(credited, [usd("10.26"), usd("20.52"), usd("10.26")]);
         assert_eq!(invoice.credited, invoice.total);

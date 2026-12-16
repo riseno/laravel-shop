@@ -5,7 +5,7 @@ use laravel_currency::Money;
 use laravel_orders::Order;
 use serde::{Deserialize, Serialize};
 
-use crate::integrations::organization::unscoped;
+use crate::integrations::organization::{current_organization, unscoped};
 
 /// One checkout session of an order, and what the gateway took on it: Stripe's total and the tax
 /// Stripe Tax added, apart, as laravel-orders' order has no tax, and what's been refunded of
@@ -69,7 +69,7 @@ pub struct ShopPayment {
 
 impl ShopPayment {
     /// The order's payment: the paid one, else its latest checkout's, or `None` for an order
-    /// that never went to checkout.
+    /// that never went to checkout, or that's another organization's than the current one.
     ///
     /// ```no_run
     /// use laravel_shop::prelude::*;
@@ -84,7 +84,7 @@ impl ShopPayment {
     /// Fails when the database can't be read.
     pub async fn for_order(order: &Order) -> laravel::Result<Option<Self>> {
         let mut payments = Self::query()
-            .filter(Self::order_id.eq(order.id) & Self::organization_id.eq(order.organization_id))
+            .filter(Self::order_id.eq(order.id) & Self::organization_id.eq(current_organization()))
             .order_by(Self::attempt.desc())
             .get()
             .await?;

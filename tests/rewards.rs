@@ -5,7 +5,9 @@
 
 mod common;
 
-use common::{customer, delivered, delivered_again, paid, per_dollar, points, recorded, usd};
+use common::{
+    customer, delivered, delivered_again, failed, paid, per_dollar, points, recorded, usd,
+};
 use laravel_orders::prelude::{NewLine, NewOrder, ShippingMethod};
 use laravel_orders::{OrderPaid, OrderRefunded};
 use laravel_rewards::{EntryKind, LedgerEntry};
@@ -101,6 +103,70 @@ async fn earns_on_what_is_left_when_a_refund_is_heard_first() {
             earned[0].metadata["refunds"],
             serde_json::json!([refund.order_refund_id])
         );
+        Ok(())
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn gives_back_a_failed_refunds_points_once() {
+    for shop in [common::cluster(1).await, per_dollar(1).await] {
+        let (ada, mut order, refund) = shop
+            .on(0, async || -> laravel::Result<_> {
+                let ada = customer("ada@example.com").await?;
+                let mut order = paid(&shop.apps[0], tea_set(ada), "4.13").await;
+                delivered().await?;
+                let refund = Shop::refund(&mut order).all().await?;
+                delivered().await?;
+                assert_eq!(points(ada).await?, 0);
+                Ok((ada, order, refund))
+            })
+            .await
+            .unwrap();
+        let earned = shop
+            .on(0, async || LedgerEntry::query().first().await)
+            .await;
+        let earned = earned.unwrap().expect("the order's points").points;
+
+        failed(&shop, &refund).await;
+        shop.on(0, async || -> laravel::Result<()> {
+            delivered_again().await?;
+            assert_eq!(points(ada).await?, earned, "{earned} points given back");
+            order = common::reload(&order).await;
+            Shop::refund(&mut order).all().await?;
+            delivered().await?;
+            delivered_again().await?;
+            assert_eq!(points(ada).await?, 0, "taken back again");
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn earns_a_failed_refunds_share_when_the_order_earned_without_it() {
+    let shop = per_dollar(1).await;
+    let (ada, mut order, refund) = shop
+        .on(0, async || -> laravel::Result<_> {
+            let ada = customer("ada@example.com").await?;
+            let mut order = paid(&shop.apps[0], tea_set(ada), "4.13").await;
+            let refund = Shop::refund(&mut order).amount(usd("10.83")).await?;
+            delivered().await?;
+            assert_eq!(points(ada).await?, 39, "a point a dollar of the 39.49 kept");
+            Ok((ada, order, refund))
+        })
+        .await
+        .unwrap();
+
+    failed(&shop, &refund).await;
+    shop.on(0, async || -> laravel::Result<()> {
+        assert_eq!(points(ada).await?, 49, "and of the refund's 10.00");
+        order = common::reload(&order).await;
+        Shop::refund(&mut order).all().await?;
+        delivered().await?;
+        assert_eq!(points(ada).await?, 0);
         Ok(())
     })
     .await

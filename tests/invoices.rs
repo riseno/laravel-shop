@@ -5,11 +5,16 @@
 
 mod common;
 
-use common::{delivered, delivered_again, paid, recorded, usd};
-use laravel_invoices::{Invoice, InvoiceKind, InvoiceLine, InvoiceStatus};
+use std::sync::Arc;
+use std::time::Duration;
+
+use common::{User, customer, delivered, delivered_again, failed, paid, recorded, usd};
+use laravel::testing::prelude::*;
+use laravel_invoices::{HasInvoices as _, Invoice, InvoiceKind, InvoiceLine, InvoiceStatus, Line};
 use laravel_orders::prelude::{Address, NewLine, NewOrder, Order, Payment, ShippingMethod};
 use laravel_orders::{OrderPaid, OrderRefunded};
 use laravel_shop::{GatewayTax, prelude::*};
+use tokio::sync::Notify;
 
 /// The order's invoice.
 async fn invoice_of(order: &Order) -> laravel::Result<Invoice> {
@@ -244,6 +249,59 @@ async fn credits_a_refund_heard_before_its_invoice() {
     .unwrap();
 }
 
+/// A credit note issued on another server while a refund's is being issued stays in the invoice's
+/// credited total, as on MySQL a transaction reads the rows as they were at its first read.
+#[tokio::test(flavor = "multi_thread")]
+async fn counts_a_credit_note_issued_meanwhile() {
+    let shop = common::cluster(1).await;
+    let (order, refunded) = shop
+        .on(0, async || -> laravel::Result<_> {
+            let mugs = NewOrder::new().line(NewLine::new("Mug", usd("8.50")).quantity(2));
+            let mut order = paid(&shop.apps[0], mugs, "0").await;
+            delivered().await?;
+            let mug = order.lines[0].id;
+            Shop::refund(&mut order).line(mug, 1).await?;
+            let [refunded] = recorded::<OrderRefunded>().await?.try_into().unwrap();
+            Ok((order, refunded))
+        })
+        .await
+        .unwrap();
+
+    let issuing = Arc::new(Notify::new());
+    let results = shop
+        .race(2, |i| {
+            let (issuing, order, refunded) = (issuing.clone(), order.clone(), refunded.clone());
+            Box::pin(async move {
+                if i == 1 {
+                    issuing.notified().await;
+                    return laravel::event::dispatch(refunded).await;
+                }
+                laravel::db::transaction(async |_| {
+                    let goodwill = Line::new("Goodwill", usd("1.00"));
+                    invoice_of(&order).await?.credit().line(goodwill).await?;
+                    issuing.notify_one();
+                    // Held open as the refund's credit note starts.
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    Ok(())
+                })
+                .await
+            })
+        })
+        .await;
+    results
+        .into_iter()
+        .collect::<laravel::Result<()>>()
+        .unwrap();
+
+    shop.on(0, async || -> laravel::Result<()> {
+        assert_eq!(count(InvoiceKind::CreditNote).await?, 2);
+        assert_eq!(invoice_of(&order).await?.credited, usd("9.50"));
+        Ok(())
+    })
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
 async fn invoices_a_guest_by_email_or_as_a_guest() {
     let shop = common::cluster(1).await;
@@ -261,6 +319,150 @@ async fn invoices_a_guest_by_email_or_as_a_guest() {
         assert!(emailed.taxes.is_empty());
         assert_eq!(emailed.total, usd("8.50"));
         assert_eq!(invoice_of(&unknown).await?.buyer.name, "Guest");
+        Ok(())
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn invoices_the_customer_who_paid_under_their_name() {
+    let shop = common::cluster(1).await;
+    shop.on(0, async || -> laravel::Result<()> {
+        let ada = customer("ada@example.com").await?;
+        let mug = NewOrder::new()
+            .customer(ada)
+            .email("ada@example.com")
+            .line(NewLine::new("Mug", usd("8.50")));
+        let order = paid(&shop.apps[0], mug, "0").await;
+        delivered().await?;
+
+        let invoice = invoice_of(&order).await?;
+        assert_eq!(
+            (invoice.buyer_type.as_deref(), invoice.buyer_id),
+            (Some("users"), Some(ada))
+        );
+        assert_eq!(invoice.buyer.name, "ada");
+        assert_eq!(invoice.buyer.email.as_deref(), Some("ada@example.com"));
+        let ada: Option<User> = User::query().filter(User::id.eq(ada)).first().await?;
+        assert_eq!(ada.expect("ada").invoices().count().await?, 1);
+        Ok(())
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn credits_a_refund_once_its_money_has_gone() {
+    let shop = common::cluster(1).await;
+    let order = shop
+        .on(0, async || -> laravel::Result<_> {
+            let mugs = NewOrder::new().line(NewLine::new("Mug", usd("8.50")).quantity(2));
+            let mut order = paid(&shop.apps[0], mugs, "0").await;
+            delivered().await?;
+            shop.gateway.throttle_refunds();
+            let mug = order.lines[0].id;
+            let throttled = Shop::refund(&mut order).line(mug, 1).await?;
+            assert_eq!(throttled.status, ShopRefundStatus::Pending);
+            delivered().await?;
+            assert_eq!(
+                count(InvoiceKind::CreditNote).await?,
+                0,
+                "not before the gateway takes it"
+            );
+            laravel_shop::testing::travel(1.hour()).await?;
+            Ok(order)
+        })
+        .await
+        .unwrap();
+
+    (shop.apps[0].command("shop:sweep").await).assert_error_output_contains("sent 1 refunds");
+    shop.on(0, async || -> laravel::Result<()> {
+        delivered().await?;
+        assert_eq!(count(InvoiceKind::CreditNote).await?, 1);
+
+        shop.gateway.refuse_refunds("The charge was disputed");
+        let mut order = common::reload(&order).await;
+        let mug = order.lines[0].id;
+        let refused = Shop::refund(&mut order).line(mug, 1).await?;
+        assert_eq!(refused.status, ShopRefundStatus::Failed);
+        delivered().await?;
+        delivered_again().await?;
+        assert_eq!(
+            count(InvoiceKind::CreditNote).await?,
+            1,
+            "nor once it's refused"
+        );
+        assert_eq!(count(InvoiceKind::Invoice).await?, 1);
+        Ok(())
+    })
+    .await
+    .unwrap();
+}
+
+/// A refund the gateway took, then failed after its credit note, is billed again, once; a later
+/// refund the order's invoice can't hold is credited on it and the re-billing invoice.
+#[tokio::test]
+async fn bills_again_a_refund_that_fails_after_its_credit_note() {
+    let shop = common::cluster(1).await;
+    let (ada, order, refund) = shop
+        .on(0, async || -> laravel::Result<_> {
+            let ada = customer("ada@example.com").await?;
+            let mugs = NewOrder::new()
+                .customer(ada)
+                .line(NewLine::new("Mug", usd("10.00")).quantity(2));
+            let mut order = paid(&shop.apps[0], mugs, "2.00").await;
+            let refund = Shop::refund(&mut order).amount(usd("11.00")).await?;
+            delivered().await?;
+            Ok((ada, order, refund))
+        })
+        .await
+        .unwrap();
+
+    failed(&shop, &refund).await;
+    shop.on(0, async || -> laravel::Result<()> {
+        delivered().await?;
+        let note = Invoice::of_source("shop_refunds", refund.id).await?;
+        let note = note.expect("the refund's credit note");
+        let rebilled = Invoice::of_source("shop_refunds_failed", refund.id).await?;
+        let rebilled = rebilled.expect("the re-billing invoice");
+        assert_eq!(
+            (rebilled.kind, rebilled.status),
+            (InvoiceKind::Invoice, InvoiceStatus::Paid)
+        );
+        assert_eq!((rebilled.total, rebilled.tax), (note.total, note.tax));
+        assert_eq!(
+            (rebilled.buyer_type.as_deref(), rebilled.buyer_id),
+            (Some("users"), Some(ada))
+        );
+        assert_eq!(count(InvoiceKind::Invoice).await?, 2);
+
+        // All 22.00 back: the 11.00 the invoice has left, and the 11.00 billed again.
+        let mut order = common::reload(&order).await;
+        let again = Shop::refund(&mut order).all().await?;
+        delivered().await?;
+        delivered_again().await?;
+        let invoice = invoice_of(&order).await?;
+        let credited = async |source, credited: &Invoice| -> laravel::Result<_> {
+            let note = Invoice::of_source(source, again.id).await?.expect(source);
+            assert_eq!(note.credited_invoice_id, Some(credited.id));
+            Ok((note.total, note.tax))
+        };
+        assert_eq!(
+            credited("shop_refunds", &invoice).await?,
+            (usd("11.00"), usd("1.00"))
+        );
+        assert_eq!(
+            credited("shop_refunds_2", &rebilled).await?,
+            (usd("11.00"), usd("1.00"))
+        );
+        assert_eq!(invoice.credited, invoice.total);
+        let rebilled = Invoice::of_source("shop_refunds_failed", refund.id).await?;
+        assert_eq!(
+            rebilled.map(|rebilled| rebilled.credited),
+            Some(usd("11.00"))
+        );
+        assert_eq!(count(InvoiceKind::CreditNote).await?, 3);
         Ok(())
     })
     .await
@@ -308,6 +510,70 @@ async fn shares_the_tax_over_more_lines_than_stripe_takes() {
                 .all(|(_, tax, _)| *tax == usd("0.08") || *tax == usd("0.09"))
         );
         assert_eq!(invoice.total, usd("109.33"));
+        Ok(())
+    })
+    .await
+    .unwrap();
+}
+
+/// Without organizations, the shop has one seller, `INVOICES_SELLER_*`: without it no paid order
+/// could be invoiced, so the app doesn't start.
+#[cfg(not(feature = "organization"))]
+#[tokio::test]
+async fn refuses_to_start_without_a_seller() {
+    for unset in ["", "  "] {
+        let error = common::boot_with_env(&[("INVOICES_SELLER_NAME", unset)])
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(common::error(&error), Error::Config { setting, .. } if setting == "INVOICES_SELLER_NAME"),
+            "{error}"
+        );
+        assert!(error.to_string().contains("INVOICES_SELLER_*"), "{error}");
+    }
+}
+
+/// With organizations, each sells its own orders, under its name and the details in its
+/// settings, and numbers its invoices apart from the others' invoices.
+#[cfg(feature = "organization")]
+#[tokio::test]
+async fn each_organization_invoices_its_own_orders() {
+    use laravel::model::create;
+    use laravel_organization::{HasSettings as _, Organization};
+
+    let shop = common::cluster(1).await;
+    shop.on(0, async || -> laravel::Result<()> {
+        let mut invoices = Vec::new();
+        for (name, tax_id) in [("Acme", Some("GB123456789")), ("Globex", None)] {
+            let mut organization = create!(Organization {
+                name: name,
+                owner_id: 1
+            })
+            .await?;
+            if let Some(tax_id) = tax_id {
+                (organization.settings_mut())
+                    .set("invoices", serde_json::json!({ "tax_id": tax_id }))
+                    .await?;
+            }
+            let mug = NewOrder::new().line(NewLine::new("Mug", usd("8.50")));
+            let order = (organization
+                .execute(|| async { Ok(paid(&shop.apps[0], mug, "0").await) }))
+            .await?;
+            delivered().await?;
+            let invoice = invoice_of(&order).await?;
+            assert_eq!(invoice.organization_id, Some(organization.id));
+            invoices.push(invoice);
+        }
+        let sellers: Vec<_> = (invoices.iter())
+            .map(|invoice| {
+                (
+                    invoice.seller.name.as_str(),
+                    invoice.seller.tax_id.as_deref(),
+                )
+            })
+            .collect();
+        assert_eq!(sellers, [("Acme", Some("GB123456789")), ("Globex", None)]);
+        assert_eq!(invoices[0].number, invoices[1].number);
         Ok(())
     })
     .await
