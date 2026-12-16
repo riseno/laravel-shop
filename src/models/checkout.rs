@@ -393,7 +393,7 @@ async fn close(order_id: i64, organization_id: i64) -> laravel::Result<()> {
 /// paid meanwhile is left to its webhook, which finds the order cancelled and pays it late.
 async fn expire_sessions(cancelled: Event<OrderCancelled>) -> laravel::Result<()> {
     in_organization(cancelled.organization_id, || {
-        Inbox::once("shop-expire-sessions", &cancelled.id, async || match close(
+        Inbox::once("shop-expire-session", &cancelled.id, async || match close(
             cancelled.order_id,
             cancelled.organization_id,
         )
