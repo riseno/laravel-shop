@@ -158,6 +158,7 @@ pub async fn cluster_of(
                     ("DATABASE_URL", url.as_str()),
                     ("DB_MAX_CONNECTIONS", "4"),
                     ("STRIPE_WEBHOOK_SECRET", WEBHOOK_SECRET),
+                    ("INVOICES_SELLER_NAME", "Test Shop"),
                 ])
                 .with_providers(|providers| {
                     providers.add(provider);

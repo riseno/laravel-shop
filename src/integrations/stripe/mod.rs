@@ -15,7 +15,8 @@ pub use webhook::sign;
 pub(crate) use webhook::{is_for, parse, verify};
 
 use crate::{
-    CheckoutRequest, Error, GatewaySession, PaymentEvent, PaymentGateway, ShopConfig, ShopPayment,
+    CheckoutRequest, Error, GatewaySession, GatewayTax, PaymentEvent, PaymentGateway, ShopConfig,
+    ShopPayment,
 };
 
 /// The metadata key that names the order of a session the shop opened. A customer can't set
@@ -193,6 +194,15 @@ impl PaymentGateway for Stripe {
             .as_str()
             .map(str::to_owned)
             .ok_or_else(|| Error::gateway("Stripe answered a refund without an id").into())
+    }
+
+    async fn taxes(&self, session_id: &str) -> laravel::Result<Vec<GatewayTax>> {
+        let path =
+            format!("/v1/checkout/sessions/{session_id}?expand%5B%5D=total_details.breakdown");
+        match self.get(&path).await? {
+            Ok(session) => webhook::taxes(&session),
+            Err((_, message)) => Err(Error::gateway(message).into()),
+        }
     }
 }
 

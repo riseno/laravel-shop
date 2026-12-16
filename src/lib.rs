@@ -23,8 +23,8 @@ pub use events::{OrderPaidLate, RefundFailed};
 pub use integrations::stripe::sign as sign_stripe_webhook;
 pub use models::*;
 pub use payments::{
-    CheckoutRequest, FakeGateway, FakeRefund, FakeSession, GatewaySession, PaymentEvent,
-    PaymentGateway,
+    CheckoutRequest, FakeGateway, FakeRefund, FakeSession, GatewaySession, GatewayTax,
+    PaymentEvent, PaymentGateway,
 };
 pub use service_provider::{LatePayments, ShopConfig, ShopServiceProvider};
 
