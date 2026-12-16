@@ -130,9 +130,10 @@ async fn earns_on_what_is_left_when_a_refund_is_heard_first() {
         laravel::event::dispatch(heard_first.clone()).await?;
         assert_eq!(points(ada).await?, 0);
         laravel::event::dispatch(paid).await?;
+        assert_eq!(points(ada).await?, 39, "a point a dollar of the 39.49 kept");
         laravel::event::dispatch(heard_first).await?;
 
-        assert_eq!(points(ada).await?, 39, "a point a dollar of the 39.49 kept");
+        assert_eq!(points(ada).await?, 39, "the refund the earn left out");
         let earned: Vec<LedgerEntry> = LedgerEntry::query().get().await?;
         assert_eq!(earned.len(), 1);
         assert_eq!(

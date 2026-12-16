@@ -240,14 +240,16 @@ async fn credits_a_refund_heard_before_its_invoice() {
 
         laravel::event::dispatch(heard_first.clone()).await?;
         assert_eq!(Invoice::query().count().await?, 0);
+        // Heard without an error, so the outbox won't deliver it again: the invoice credits it.
         laravel::event::dispatch(paid).await?;
-        laravel::event::dispatch(heard_first).await?;
 
         let invoice = invoice_of(&order).await?;
         let notes: Vec<Invoice> = invoice.credit_notes().get().await?;
         assert_eq!(invoice.total, usd("18.70"));
         assert_eq!(notes.len(), 1);
         assert_eq!(notes[0].total, usd("9.35"));
+        laravel::event::dispatch(heard_first).await?;
+        assert_eq!(count(InvoiceKind::CreditNote).await?, 1);
         Ok(())
     })
     .await
