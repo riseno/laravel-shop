@@ -306,11 +306,13 @@ mod tests {
                 (http, events, checkout(1).await)
             })
             .await;
-        let second = shop
+        // Either server's sweep may publish the event.
+        let (second, other_events) = shop
             .on(1, async || {
-                client::fake()
+                let http = client::fake()
                     .with("*/v1/refunds", refused())
-                    .prevent_stray_requests()
+                    .prevent_stray_requests();
+                (http, laravel::event::fake().only::<RefundFailed>())
             })
             .await;
         (shop.apps[0]
@@ -362,6 +364,10 @@ mod tests {
                 .count()
         };
         assert_eq!(sent(&first) + sent(&second), 2);
-        assert_eq!(events.dispatched::<RefundFailed>().len(), 1);
+        assert_eq!(
+            events.dispatched::<RefundFailed>().len()
+                + other_events.dispatched::<RefundFailed>().len(),
+            1
+        );
     }
 }
