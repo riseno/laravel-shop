@@ -82,10 +82,10 @@ Booting fails with `Config`, naming the setting:
 | `STRIPE_WEBHOOK_SECRET` | none | The webhook endpoint's signing secret, `whsec_..`; required with Stripe | Boot fails, as above |
 | `STRIPE_WEBHOOK_TOLERANCE` | `300` | How old, in seconds, a signed event can be: 1 to 3,600 | Boot fails: "STRIPE_WEBHOOK_TOLERANCE is 0: give 1 to 3,600 seconds, such as 300" |
 | `STRIPE_API_BASE` | `https://api.stripe.com` | Where Stripe's API is, for a proxy or stripe-mock | |
-| `STRIPE_PREFIX` | none | A name for this app on a Stripe account it shares: it prefixes idempotency keys and tags metadata, and the webhook takes only its own events | |
+| `STRIPE_PREFIX` | none | A name for this app on a Stripe account it shares: it prefixes idempotency keys and tags metadata, and the webhook takes only its own events. Each app sharing an account needs one | |
 | `SHOP_SUCCESS_URL` | `/` | Where a paid customer lands, with `?order={id}` | Boot fails: "SHOP_SUCCESS_URL is \"orders\": give a path such as /orders/thanks, or an http(s) URL such as https://example.com/orders/thanks" |
 | `SHOP_CANCEL_URL` | `/` | Where a customer who left Stripe lands, with `?order={id}` | As `SHOP_SUCCESS_URL` |
-| `SHOP_LATE_PAYMENTS` | `refund` | `refund` or `keep` a payment that came after its order closed | Boot fails: "\"later\" isn't a choice: give refund or keep" |
+| `SHOP_LATE_PAYMENTS` | `refund` | `refund` or `keep` a payment that came after its order closed. A second payment of an order already paid is refunded either way | Boot fails: "\"later\" isn't a choice: give refund or keep" |
 
 ```rust,ignore
 Application::configure().with_config(|config, _env| {     // src/app.rs, over the variables
@@ -110,7 +110,10 @@ Application::configure().with_config(|config, _env| {     // src/app.rs, over th
 | `POST /shop/fake-checkout/{session}/cancel` | Redirects to its cancel URL, leaving the session open |
 
 - Stripe fills in `{CHECKOUT_SESSION_ID}` only in a success URL, so the cancel URL names the order.
-- A redirect adds `?order={id}`, or `&order={id}` when the URL has a query already.
+- A redirect adds `?order={id}`, or `&order={id}` when the URL has a query already, before any
+  `#fragment`. The id proves nothing: show the order only to its customer.
+- The success page asks the gateway about an open session 5 times a minute at most, per session
+  on each server, and not at all once it's settled.
 - The webhook answers `200 {"received": true, "result": ..}` once the event is stored, `400` to a
   bad signature, and `500` when it can't store the event, so Stripe sends it again.
 
@@ -154,6 +157,8 @@ Shop::refund(&mut order).await -> ShopRefund
 - The payment's row lock keeps the refunds under what was paid. One over is laravel-orders'
   `RefundTooLarge { refundable }`, tax included, and `.all()` with nothing left is laravel-orders'
   `Invalid`.
+- One the gateway can't take now stays `Pending`, and `shop:sweep` sends it again. One it refuses
+  for good is `Failed`, and `RefundFailed` fires once.
 
 ## Payments and refunds
 
@@ -203,7 +208,9 @@ impl PaymentGateway for MyGateway {
 - Each call is sent with an idempotency key, so a call made again gives the same session or
   refund.
 - `expire_checkout` on a session that's expired, or that the gateway doesn't have, succeeds.
-- A gateway's failure is `Error::Gateway`, and nothing changes.
+- A gateway's failure is `Error::Gateway`, and nothing changes. A refund refused with
+  `retryable: false` is `Failed`, with `RefundFailed`; one that's `retryable` is sent again by
+  `shop:sweep`. Stripe's `400` and `402` aren't retryable; its `429`, `401`, `403` and `5xx` are.
 - A gateway of your own reports its events with `PaymentEvent` from its own webhook route.
 
 | `CheckoutRequest` | |
@@ -262,8 +269,8 @@ laravel-orders' `Inbox::once`. laravel-orders' events come as they do without th
 
 | Event | Fields | When |
 | --- | --- | --- |
-| `OrderPaidLate` | `id`, `order_id`, `organization_id`, `payment_id` (the `ShopPayment`), `amount`, `refund_id: Option<i64>` (the `ShopRefund`, with `SHOP_LATE_PAYMENTS=refund`) | A session was paid after its order expired or was cancelled |
-| `RefundFailed` | `id`, `order_id`, `organization_id`, `refund_id` (the `ShopRefund`), `reason` | The gateway couldn't send a refund's money |
+| `OrderPaidLate` | `id`, `order_id`, `organization_id`, `payment_id` (the `ShopPayment`), `amount`, `refund_id: Option<i64>` (the `ShopRefund`, with `SHOP_LATE_PAYMENTS=refund`, or when the order was paid already) | A session was paid after its order expired, was cancelled or was paid by another |
+| `RefundFailed` | `id`, `order_id`, `organization_id`, `refund_id` (the `ShopRefund`), `reason` | The gateway refused a refund for good, or couldn't send its money |
 
 ## Testing your app
 
@@ -289,7 +296,7 @@ developer and says what to do; `message()` is for the customer; `code()` is the 
 | Error | Check | Status | Code | Customer message |
 | --- | --- | --- | --- | --- |
 | `Config { setting, message }` | `is_shop_misconfigured` | 500 | `shop_misconfigured` | Payments aren't set up yet. |
-| `Gateway { message }` | `is_gateway_failed` | 502 | `gateway_failed` | We couldn't reach the payment provider. Please try again. |
+| `Gateway { message, retryable }` | `is_gateway_failed` | 502 | `gateway_failed` | We couldn't reach the payment provider. Please try again. |
 | `InvalidSignature(reason)` | `is_signature_rejected` | 400 | `invalid_signature` | That request isn't from Stripe. |
 | `SessionPaid` | `is_session_paid` | 409 | `session_paid` | This order has just been paid. |
 | `Invalid { reason, message }` | `is_shop_invalid` | 422 | `invalid` | the reason |

@@ -34,11 +34,26 @@ pub enum Error {
     #[status(500)]
     Config { setting: String, message: String },
 
-    /// The gateway couldn't be reached, or refused the call, as `message` says. Nothing changed:
-    /// try again, or let `shop:sweep` do it.
+    /// The gateway couldn't be reached, or refused the call, as `message` says. Nothing changed.
+    /// When it's `retryable`, try again, or let `shop:sweep` do it. When it isn't, the gateway
+    /// refused the call for good, as Stripe does a refund of a disputed charge, so `shop:sweep`
+    /// fails the refund and sends [`RefundFailed`](crate::RefundFailed). A gateway of the app's
+    /// own says which:
+    ///
+    /// ```
+    /// let refused = laravel_shop::Error::Gateway {
+    ///     message: "The charge was disputed".into(),
+    ///     retryable: false,
+    /// };
+    /// ```
     #[error("{message}")]
     #[status(502)]
-    Gateway { message: String },
+    Gateway {
+        message: String,
+        /// Whether the same call can still work, as after a timeout, a rate limit or a `5xx`.
+        #[serde(skip)]
+        retryable: bool,
+    },
 
     /// A webhook's `Stripe-Signature` is missing, bad or too old, as the reason says: it isn't
     /// from Stripe, or it's signed with another endpoint's secret.
@@ -94,10 +109,11 @@ impl Error {
         }
     }
 
-    /// The error of a gateway that failed, as `message` says.
+    /// The error of a gateway that failed, as `message` says, for a call that can be tried again.
     pub(crate) fn gateway(message: impl Into<String>) -> Self {
         Self::Gateway {
             message: message.into(),
+            retryable: true,
         }
     }
 

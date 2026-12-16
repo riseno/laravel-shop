@@ -452,7 +452,7 @@ struct Rewarding {
 /// | `STRIPE_PREFIX` | none | Tags this app's sessions and idempotency keys, so apps can share an account |
 /// | `SHOP_SUCCESS_URL` | `/` | Where a paid customer lands, with `?order={id}`: a path or an http(s) URL |
 /// | `SHOP_CANCEL_URL` | `/` | Where a customer who left Stripe lands, with `?order={id}` |
-/// | `SHOP_LATE_PAYMENTS` | `refund` | What a payment after its order expired or was cancelled gets: `refund` or `keep` |
+/// | `SHOP_LATE_PAYMENTS` | `refund` | What a payment after its order expired or was cancelled gets: `refund` or `keep`. A second payment of an order already paid is refunded either way |
 ///
 /// Boot refuses a setting that's wrong. Its `Debug` hides the secrets.
 ///
@@ -496,7 +496,8 @@ pub struct ShopConfig {
     /// URL.
     #[env("SHOP_CANCEL_URL", default = "/")]
     pub cancel_url: String,
-    /// What a payment after its order expired or was cancelled gets.
+    /// What a payment after its order expired or was cancelled gets. A second payment of an
+    /// order already paid is refunded whatever it says.
     #[env("SHOP_LATE_PAYMENTS", default = LatePayments::Refund)]
     pub late_payments: LatePayments,
 }
@@ -520,7 +521,10 @@ impl ShopConfig {
             ("SHOP_CANCEL_URL", &self.cancel_url),
         ] {
             let path = url.starts_with('/') && !url.starts_with("//");
-            if !(path || url.starts_with("https://") || url.starts_with("http://")) {
+            // Browsers read a backslash as a slash and drop tabs and newlines, so `/\evil.example`
+            // and `/\t/evil.example` would go to another site.
+            let misread = url.contains(|c: char| c == '\\' || c.is_whitespace() || c.is_control());
+            if misread || !(path || url.starts_with("https://") || url.starts_with("http://")) {
                 return Err(Error::config(
                     setting,
                     format!(
@@ -560,7 +564,8 @@ impl fmt::Debug for ShopConfig {
 /// What a payment that comes after its order expired or was cancelled gets, as
 /// `SHOP_LATE_PAYMENTS` names it. Either way its [`ShopPayment`](crate::ShopPayment) is
 /// [`Late`](crate::ShopPaymentStatus::Late), the order stays as it was, and
-/// [`OrderPaidLate`](crate::OrderPaidLate) fires.
+/// [`OrderPaidLate`](crate::OrderPaidLate) fires. A second payment of an order another payment
+/// paid is refunded either way, as keeping it would charge the customer twice.
 ///
 /// ```
 /// use laravel_shop::LatePayments;
@@ -574,7 +579,7 @@ pub enum LatePayments {
     #[default]
     Refund,
     /// Kept: the app decides, on `OrderPaidLate`, to ship it another way or refund it in the
-    /// gateway's dashboard.
+    /// gateway's dashboard. It never keeps a double charge.
     Keep,
 }
 
@@ -605,7 +610,15 @@ mod tests {
         absolute.cancel_url = "/checkout".into();
         assert!(absolute.check().is_ok());
 
-        for url in ["thanks", "//evil.example", "ftp://example.com", ""] {
+        for url in [
+            "thanks",
+            "//evil.example",
+            "/\\evil.example",
+            "/\t/evil.example",
+            "https://example.com/ thanks",
+            "ftp://example.com",
+            "",
+        ] {
             let mut wrong = config();
             wrong.cancel_url = url.into();
             assert!(wrong.check().is_err(), "{url:?}");

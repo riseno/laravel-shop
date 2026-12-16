@@ -4,7 +4,7 @@
 use laravel::db::Transaction;
 use laravel::model::{create, update};
 use laravel_currency::Money;
-use laravel_orders::{OrderError, Payment};
+use laravel_orders::{OrderError, Payment, PaymentStatus};
 
 use super::PaymentEvent;
 use crate::events::outbox;
@@ -137,12 +137,17 @@ async fn paid(
             return Ok(());
         }
         let before_tax = total.subtract(tax).map_err(Error::from)?;
+        let paid_already = order.payment_status != PaymentStatus::Pending;
         let late = match order
             .mark_paid(Payment::new(&payment.gateway, &session_id, before_tax))
             .await
         {
             Ok(recorded) if recorded.applied => None,
-            Ok(_) => Some(ShopConfig::current().late_payments == LatePayments::Refund),
+            // A second payment of an order another paid is refunded, whatever
+            // `SHOP_LATE_PAYMENTS` says: it would charge the customer twice.
+            Ok(_) => Some(
+                paid_already || ShopConfig::current().late_payments == LatePayments::Refund,
+            ),
             // Refunded in full, as a late payment, whatever `SHOP_LATE_PAYMENTS` says: the order
             // can't take it.
             Err(error) if error.is_amount_mismatch() => {
@@ -261,9 +266,9 @@ async fn dashboard_refund(found: ShopPayment, refunded: Money) -> laravel::Resul
     .await
 }
 
-/// A refund the gateway failed after taking it: `Failed`, once, and `RefundFailed` in the outbox
-/// with it. The order's refund stays, as the money is owed.
-async fn failed(refund: ShopRefund, reason: String) -> laravel::Result<()> {
+/// A refund the gateway failed after taking it, or refused for good: `Failed`, once, and
+/// `RefundFailed` in the outbox with it. The order's refund stays, as the money is owed.
+pub(crate) async fn failed(refund: ShopRefund, reason: String) -> laravel::Result<()> {
     transaction(async move |_| {
         let row = ShopRefund::id.eq(refund.id)
             & ShopRefund::organization_id.eq(refund.organization_id)

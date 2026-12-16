@@ -15,7 +15,8 @@ use serde::{Deserialize, Serialize};
 /// A payment came after its order expired or was cancelled, so the order stayed as it was. With
 /// `SHOP_LATE_PAYMENTS=refund`, the default, it went back to the customer through the gateway,
 /// as `refund_id` says; with `keep`, the app decides: ship the order another way, or refund it in
-/// the gateway's dashboard.
+/// the gateway's dashboard. A second payment of an order another payment paid goes back either
+/// way, as keeping it would charge the customer twice.
 ///
 /// ```no_run
 /// use laravel::event::{Event, listener};

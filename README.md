@@ -45,6 +45,7 @@ Every type, method, error, setting and table is in the [reference](docs/api.md).
 - [Refund](#refund)
 - [Late payments](#late-payments)
 - [When a call is refused](#when-a-call-is-refused)
+- [What your app checks](#what-your-app-checks)
 - [Test your app](#test-your-app)
 - [Organizations](#organizations)
 - [Invoices and rewards](#invoices-and-rewards)
@@ -86,7 +87,8 @@ Then run `laravel migrate`. The shop keeps `shop_payments`, `shop_refunds`, `sho
 - `shop:sweep` runs every minute on the scheduler, on every server at once. It retries what
   failed.
 - Booting fails, naming the setting to fix:
-  - when a return URL isn't a path or an http(s) URL;
+  - when a return URL isn't a path or an http(s) URL, or has a backslash, a space or a control
+    character;
   - when the tolerance isn't 1 to 3,600 seconds;
   - with the fake gateway in production.
 
@@ -126,20 +128,25 @@ stripe listen --forward-to localhost:8000/shop/stripe/webhook \
 
 Stripe posts to `POST /shop/stripe/webhook`. There's nothing to write: the route is outside the
 `web` group, so it has no CSRF check and no session. In development, give the secret the Stripe
-CLI prints as `STRIPE_WEBHOOK_SECRET`.
+CLI prints as `STRIPE_WEBHOOK_SECRET`. An empty one counts as unset, and every event is refused
+with a `500` until it's set.
 
 - An event whose `Stripe-Signature` is missing, bad or older than `STRIPE_WEBHOOK_TOLERANCE` is
   refused with `400` before anything is read.
 - Amounts come from the signed event, never from a request.
 - Each event is stored once by its id and handled under a lease. A retry from Stripe, or the same
   event on a second server, changes nothing.
-- An event that can't be handled yet is kept, and `shop:sweep` tries it again with backoff.
+- An event that can't be handled yet is kept, and `shop:sweep` tries it again with backoff, up to
+  every 32 minutes, until it's handled.
+  - Each app on a shared Stripe account needs its own `STRIPE_PREFIX`. Without one, their
+    idempotency keys collide, and each gets the other's events, which it tries forever.
   - Stripe gets `200 {"received": true, ..}` once the event is stored, and a `500` if it can't
     be stored, so that Stripe sends it again.
 - Events of another app on the same Stripe account (by `STRIPE_PREFIX`), of a connected account,
   or of a session the shop didn't open are acknowledged and ignored.
 - `GET /shop/checkout/success` reads the session from Stripe and settles it as the webhook
-  would, so a customer sees the order paid before the webhook comes.
+  would, so a customer sees the order paid before the webhook comes. Anyone can load it, so it
+  asks Stripe about an open session 5 times a minute at most, on each server.
 
 ## Refund
 
@@ -160,7 +167,9 @@ Shop::refund(&mut order).all().await?;                                // all tha
   laravel-orders' `RefundTooLarge`, with what's left, tax included. `.all()` with nothing left is
   laravel-orders' `Invalid`.
 - When the gateway can't be reached, the refund is recorded as `Pending`, and `shop:sweep`
-  sends it again. When the money doesn't reach the customer, `RefundFailed` fires.
+  sends it again, as it does after a rate limit, a wrong key or a `5xx`.
+- When Stripe refuses a refund for good (a `400` or `402`, as for a disputed charge), or the money
+  doesn't reach the customer, the refund is `Failed` and `RefundFailed` fires, once.
 - A refund made in Stripe's dashboard is recorded on the order too, as a `Dashboard` refund.
 
 ## Late payments
@@ -176,6 +185,9 @@ open, or the webhook was slow. The order stays as it is, the `ShopPayment` is `L
 - With `refund`, the payment goes back in full through the gateway, once.
 - With `keep`, the app decides: ship the order another way, or refund it in Stripe's dashboard,
   which the shop then records.
+- A second payment of an order another payment paid, from a session left open in another tab,
+  goes back in full either way: `keep` never keeps a double charge. `OrderPaidLate` fires for it
+  too.
 - `OrderPaidLate` and `RefundFailed` go through the shop's outbox: written with the change, then
   dispatched by the `shop:outbox` tick, every second on every server, or by `shop:sweep`. A crash
   can deliver one twice with the same `id`, so a listener that mustn't run twice gives it to
@@ -224,6 +236,19 @@ match Shop::cancel(&mut order).await {
 ```json
 {"message": "That request isn't from Stripe.", "error": "invalid_signature"}
 ```
+
+## What your app checks
+
+The shop trusts Stripe's signed events, never what a browser sends, and leaves who may do what to
+the app.
+
+- `?order={id}` on the return pages is the order's id, in sequence, so anyone can type another.
+  Show the order only to its customer.
+- `Shop::checkout`, `Shop::resume`, `Shop::cancel` and `Shop::refund` do what they're asked.
+  Call them from a handler that checked the order is the signed-in customer's, or that the user
+  may refund it.
+- Throttle the handler that checks out: each checkout holds the cart's stock and opens a Stripe
+  session.
 
 ## Test your app
 
@@ -308,8 +333,8 @@ let shop = ShopServiceProvider::new().rewards::<User>("purchase", rewards);
    tax.
    - Tax on the order itself is proposed for laravel-orders 0.2.
 2. **A late payment** is refunded automatically, or kept with `SHOP_LATE_PAYMENTS=keep`. Either
-   way `OrderPaidLate` fires. Reopening a cancelled order for it is proposed for laravel-orders
-   0.2.
+   way `OrderPaidLate` fires, and a second payment of an order already paid is refunded.
+   Reopening a cancelled order for it is proposed for laravel-orders 0.2.
 3. **The cancel page** leaves the order pending, so the customer can `Shop::resume` it.
    `Shop::cancel` closes the session, then cancels the order.
 4. **Invoices** keep Stripe's tax as it is, through laravel-invoices 0.1.2's fixed-tax lines, so
@@ -329,6 +354,9 @@ let shop = ShopServiceProvider::new().rewards::<User>("purchase", rewards);
 - **A refund made with laravel-orders' `order.refund(..)` skips the shop**: it's recorded on the
   order but never sent to the gateway, so the customer gets nothing back. Refund with
   `Shop::refund`.
+- **A refund sent again more than 24 hours after its first try** has outlived Stripe's
+  idempotency key. If the first reached Stripe unanswered, the customer gets it twice, up to
+  what's left on the charge, and the shop records the second as a `Dashboard` refund.
 - **A dashboard refund made while a shop refund is `Pending`** comes to the right totals, but it
   can be recorded as two `Dashboard` refunds, the first short by what was pending.
 

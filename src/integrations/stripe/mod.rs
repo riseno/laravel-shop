@@ -199,7 +199,19 @@ impl PaymentGateway for Stripe {
             field("amount", amount.to_stripe_amount().map_err(Error::from)?),
         ];
         form.extend(self.metadata("metadata", payment.order_id, payment.attempt));
-        let refund = self.post("/v1/refunds", idempotency_key, form).await?;
+        // A request Stripe finds wrong, or a card's refusal, fails the same however often it's
+        // sent. A rate limit, a key that's wrong and a 5xx can pass.
+        let refund = match self.send("/v1/refunds", idempotency_key, form).await? {
+            Ok(refund) => refund,
+            Err((400 | 402, message)) => {
+                return Err(Error::Gateway {
+                    message,
+                    retryable: false,
+                }
+                .into());
+            }
+            Err((_, message)) => return Err(Error::gateway(message).into()),
+        };
         refund["id"]
             .as_str()
             .map(str::to_owned)
@@ -218,9 +230,16 @@ impl PaymentGateway for Stripe {
 
 #[cfg(test)]
 mod tests {
+    use laravel::db::values;
+    use laravel::testing::prelude::*;
+    use laravel::time::Timestamp;
+    use laravel_orders::Order;
+    use serde_json::json;
+
     use super::*;
-    use crate::ShopError;
-    use crate::common::cluster;
+    use crate::common::{checkout, cluster, cluster_of, refunds, rows};
+    use crate::testing::{SendsStripeWebhooks, StripeEvent};
+    use crate::{RefundFailed, Shop, ShopError, ShopRefundStatus};
 
     #[test]
     fn keeps_its_secret_out_of_debug_output() {
@@ -253,5 +272,96 @@ mod tests {
             }
         })
         .await;
+    }
+
+    #[tokio::test]
+    async fn sends_a_throttled_refund_again_and_fails_a_refused_one_once() {
+        let stripe = Stripe::from_config(&ShopConfig {
+            secret: Some("sk_test_unused".into()),
+            ..ShopConfig::default()
+        })
+        .unwrap();
+        let shop = cluster_of(2, |provider| provider.gateway(stripe.clone())).await;
+        let refused = || {
+            client::response()
+                .status(400)
+                .json(json!({ "error": { "message": "Charge ch_1 has been disputed." } }))
+        };
+        let throttled = client::response()
+            .status(429)
+            .json(json!({ "error": { "message": "Too many requests." } }));
+        let (first, events, checkout) = shop
+            .on(0, async || {
+                let http = client::fake()
+                    .with(
+                        "*/v1/checkout/sessions",
+                        json!({ "id": "cs_test_1", "url": "https://checkout.stripe.com/c/pay/cs_test_1" }),
+                    )
+                    .with(
+                        "*/v1/refunds",
+                        client::sequence().push(throttled).when_empty(refused()),
+                    )
+                    .prevent_stray_requests();
+                let events = laravel::event::fake().only::<RefundFailed>();
+                (http, events, checkout(1).await)
+            })
+            .await;
+        let second = shop
+            .on(1, async || {
+                client::fake()
+                    .with("*/v1/refunds", refused())
+                    .prevent_stray_requests()
+            })
+            .await;
+        (shop.apps[0]
+            .stripe_webhook(StripeEvent::paid(&checkout))
+            .await)
+            .assert_ok();
+        let order = shop
+            .on(0, async || {
+                let mut order = Order::find_by_number(&checkout.order.number).await.unwrap();
+                let refund = Shop::refund(&mut order).all().await.unwrap();
+                assert_eq!(
+                    (refund.status, refund.last_error.as_deref()),
+                    (
+                        ShopRefundStatus::Pending,
+                        Some("Stripe: Too many requests.")
+                    )
+                );
+                rows("shop_refunds", "order_id", &order)
+                    .update(values! { locked_until: None::<Timestamp> })
+                    .await
+                    .unwrap();
+                order
+            })
+            .await;
+        shop.race(4, |i| {
+            let app = shop.apps[i % 2].clone();
+            Box::pin(async move {
+                app.command("shop:sweep").await.assert_successful();
+            })
+        })
+        .await;
+        shop.apps[0].tick("shop:outbox").await.unwrap();
+
+        shop.on(0, async || {
+            let refunds = refunds(&order).await;
+            assert_eq!(
+                (refunds[0].status, refunds[0].last_error.as_deref()),
+                (
+                    ShopRefundStatus::Failed,
+                    Some("Stripe: Charge ch_1 has been disputed.")
+                )
+            );
+        })
+        .await;
+        let sent = |http: &client::HttpFake| {
+            let sent = http.sent();
+            sent.iter()
+                .filter(|request| request.url().ends_with("/v1/refunds"))
+                .count()
+        };
+        assert_eq!(sent(&first) + sent(&second), 2);
+        assert_eq!(events.dispatched::<RefundFailed>().len(), 1);
     }
 }

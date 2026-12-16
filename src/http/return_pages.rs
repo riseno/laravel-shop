@@ -4,9 +4,10 @@
 use laravel::config::Section;
 use laravel::container::Registrar;
 use laravel::prelude::*;
+use laravel::rate_limit::{self, Limit};
 
 use crate::payments::{gateway, settle};
-use crate::{ShopConfig, ShopPayment};
+use crate::{ShopConfig, ShopPayment, ShopPaymentStatus};
 
 /// The success and cancel routes, outside the `web` group, as the webhook is.
 pub(crate) fn register(app: &mut Registrar) {
@@ -28,7 +29,8 @@ struct Cancel {
 
 /// `GET /shop/checkout/success?session_id=..`, which Stripe fills in: settle the session as its
 /// webhook would, then on to `SHOP_SUCCESS_URL` with the order. A gateway that can't say is
-/// logged, and the webhook settles it.
+/// logged, and the webhook settles it. Anyone can load the page, so it asks the gateway about an
+/// open session 5 times a minute at most, on each server.
 async fn success(
     config: Section<ShopConfig>,
     Query(back): Query<Success>,
@@ -37,6 +39,14 @@ async fn success(
         .await?
         .or_abort(404)?;
     let settled = async {
+        let key = format!("shop-success-{}", payment.id);
+        if payment.status != ShopPaymentStatus::Open
+            || rate_limit::attempt(&key, Limit::per_minute(5))
+                .await?
+                .is_err()
+        {
+            return Ok(());
+        }
         match gateway().await?.retrieve_checkout(&back.session_id).await? {
             Some(event) => settle::process(event).await,
             None => Ok(()),
@@ -54,8 +64,9 @@ async fn cancel(config: Section<ShopConfig>, Query(back): Query<Cancel>) -> Redi
     Redirect::to(with_order(&config.cancel_url, back.order)).status(303)
 }
 
-/// `url` with `order={id}` added to its query.
+/// `url` with `order={id}` added to its query, before its fragment.
 fn with_order(url: &str, id: i64) -> String {
+    let (url, fragment) = url.split_at(url.find('#').unwrap_or(url.len()));
     let separator = if url.contains('?') { '&' } else { '?' };
-    format!("{url}{separator}order={id}")
+    format!("{url}{separator}order={id}{fragment}")
 }

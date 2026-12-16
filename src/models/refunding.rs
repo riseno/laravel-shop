@@ -11,7 +11,7 @@ use laravel_orders::{Order, OrderError};
 
 use crate::integrations::organization::{in_organization, unscoped};
 use crate::models::clock;
-use crate::payments::{LEASE, backoff, gateway};
+use crate::payments::{LEASE, backoff, gateway, settle};
 use crate::{
     Error, Shop, ShopPayment, ShopPaymentStatus, ShopRefund, ShopRefundKind, ShopRefundStatus,
 };
@@ -28,7 +28,9 @@ impl Shop {
     /// refunds run at once.
     ///
     /// The refund is recorded first, then sent. When the gateway doesn't take it, it comes back
-    /// [`Pending`](ShopRefundStatus::Pending), and `shop:sweep` sends it again.
+    /// [`Pending`](ShopRefundStatus::Pending), and `shop:sweep` sends it again. When the gateway
+    /// refuses it for good, as Stripe does a refund of a disputed charge, it comes back
+    /// [`Failed`](ShopRefundStatus::Failed), with [`RefundFailed`](crate::RefundFailed).
     ///
     /// ```no_run
     /// use laravel_shop::prelude::*;
@@ -381,6 +383,19 @@ async fn send(id: i64, organization_id: i64) -> laravel::Result<bool> {
             })
             .await?;
             Ok(true)
+        }
+        Err(error)
+            if matches!(
+                Error::from_laravel(&error),
+                Some(Error::Gateway {
+                    retryable: false,
+                    ..
+                })
+            ) =>
+        {
+            tracing::warn!(refund = id, %error, "The gateway refused a refund for good");
+            settle::failed(refund, error.to_string()).await?;
+            Ok(false)
         }
         Err(error) => {
             tracing::warn!(refund = id, %error, "The gateway didn't take a refund: shop:sweep sends it again");
