@@ -374,6 +374,9 @@ async fn a_refused_refund_can_be_made_again(app: Application) -> laravel::Result
 - A `#[listener]` in a test file, outside the `app` crate, is heard once the test's app has
   `.with_events(|events, _| { events.discover(env!("CARGO_CRATE_NAME")); })`.
 - No test needs a Stripe key or the network.
+- A debug build's tests that check out through the store crates need a bigger test-thread stack
+  than Rust's default (a framework issue). Set it in the app's `.cargo/config.toml`:
+  `[env]` `RUST_MIN_STACK = "4194304"`.
 
 ## Organizations
 

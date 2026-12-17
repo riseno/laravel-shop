@@ -495,7 +495,8 @@ mod tests {
             .await
             .unwrap();
             assert_eq!(send_due().await.unwrap(), 0);
-            crate::testing::travel(1.minute()).await.unwrap();
+            // Past the lease with room for a database clock that runs behind this one.
+            crate::testing::travel(2.minutes()).await.unwrap();
             assert_eq!(send_due().await.unwrap(), 1);
             assert_eq!(
                 refunds(&checkout.order).await[0].status,

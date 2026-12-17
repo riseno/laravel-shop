@@ -315,6 +315,8 @@ sign_stripe_webhook(body, secret, timestamp) -> String   // a Stripe-Signature, 
   runs inside that app; `app.resolve::<FakeGateway>()` gives back its fake.
 - `travel` moves back the times the shop wrote by the database's clock, which `app.travel`
   doesn't move. laravel-orders' and the checkout's expiry stay.
+- A debug build's tests that check out through the store crates need
+  `[env] RUST_MIN_STACK = "4194304"` in the app's `.cargo/config.toml`.
 
 ## Errors
 

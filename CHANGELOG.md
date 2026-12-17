@@ -1,10 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.1.0
 
-### 0.1.0
-
-The first version, for `laravel-rust` 0.3.0. Not on crates.io yet.
+Released on 2026-12-17, for `laravel-rust` 0.3.0. The first version: an online shop for Laravel Rust apps, with checkout through Stripe Checkout and Stripe Tax, its webhook, and refunds.
 
 - `ShopServiceProvider`: one provider that registers laravel-inventory, laravel-discount, laravel-shipping-calculator, laravel-cart and laravel-orders, and laravel-organization, laravel-invoices and laravel-rewards with their features. It adds the routes, `shop:sweep` and the `shop:outbox` tick. Booting fails, naming the setting to fix, on a bad setting, a missing feature provider, or the fake gateway in production.
 - `Shop::checkout(&cart)`: the order placed through laravel-orders and one Stripe Checkout Session with Stripe Tax, the same for every caller on any number of servers. `Shop::resume(&order)` gives the open session or a new one; `Shop::cancel(&mut order)` closes the session, then cancels the order.
@@ -13,6 +11,5 @@ The first version, for `laravel-rust` 0.3.0. Not on crates.io yet.
 - `OrderPaidLate` and `RefundFailed`, through the shop's outbox, each with an `id` for laravel-orders' `Inbox::once`.
 - Feature `invoices`: one invoice for a paid order, to the cent of what Stripe took, naming Stripe's taxes, and one credit note for each refund. Feature `rewards`: a paid order's points earned once and each refund's share taken back. Feature `organization`: each organization a shop of its own.
 - `PaymentGateway` for a gateway of your own; `FakeGateway` and `laravel_shop::testing` (`StripeEvent`, `SendsStripeWebhooks`, `assert_paid`, `assert_refunded`) for tests with no Stripe key and no network.
-- Security review: the success page asks Stripe about an open session 5 times a minute at most on each server; a refund Stripe refuses for good (`400` or `402`) is `Failed` with `RefundFailed`, not sent forever, and `Error::Gateway` says whether a call is `retryable`; a second payment of an order already paid is refunded whatever `SHOP_LATE_PAYMENTS` says; a return URL with a backslash, whitespace or a control character fails boot; and `?order={id}` goes before a return URL's `#fragment`.
-- Dogfood fixes: the webhook secret is the shop's own `SHOP_STRIPE_WEBHOOK_SECRET`, so the shop can share an app with laravel-ticketing. A signed-in customer's second tab gets their open checkout back. With organizations, the shop's reads and calls are the current organization's, and each organization is its invoices' seller; without them, booting fails until `INVOICES_SELLER_NAME` is set. A `Failed` refund no longer counts as refunded: it's credited only once its money has gone, a failure after its credit note gets a paid re-billing invoice, and its points come back once. The invoice is made out to the customer who paid (`.invoices::<User>(..)`), so `user.invoices()` finds it. On MySQL, two servers crediting one invoice at once no longer lose a credit note from its credited total. The fake checkout page shows the order's number and shipping. New helpers: `StripeEvent::paid(&order)`, `body()` and `signature(..)`, `FakeGateway::refuse_refunds`, `throttle_refunds` and `allow_refunds`, `testing::travel`, and `event.order()` on the shop's events, whose listeners run in the event's organization.
+- A refund Stripe refuses for good is `Failed` with `RefundFailed`, once, and a second payment of an order already paid is refunded. The webhook secret is the shop's own, `SHOP_STRIPE_WEBHOOK_SECRET`, so the shop can share an app with laravel-ticketing.
 - Tested on SQLite, PostgreSQL 16 and MySQL 8.4, with three servers sharing one database and Stripe's webhooks duplicated and out of order.

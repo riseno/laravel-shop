@@ -11,7 +11,6 @@ homepage = "https://packages.atomesh.io/packages/laravel-shop"
 keywords = ["laravel", "shop", "stripe", "checkout", "ecommerce"]
 categories = ["web-programming", "database"]
 exclude = [".env", "*.sqlite*"]
-publish = false
 
 [package.metadata.docs.rs]
 # Models need a database driver to build.
