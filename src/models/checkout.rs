@@ -18,7 +18,7 @@ use crate::{
     CheckoutRequest, Error, Shop, ShopCheckout, ShopError, ShopPayment, ShopPaymentStatus,
 };
 
-/// laravel-rust-client 0.3.0's `Client::new` timeouts, in seconds, which it doesn't export: the
+/// laravel-rust-client 0.4.0's `Client::new` timeouts, in seconds, which it doesn't export: the
 /// whole request's and the connection's.
 const CLIENT_TIMEOUT: i64 = 30;
 const CLIENT_CONNECT: i64 = 10;

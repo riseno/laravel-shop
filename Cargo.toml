@@ -1,6 +1,6 @@
 [package]
 name = "laravel-shop"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.99"
 description = "An online shop for Laravel Rust apps: one provider for the store crates, and checkout through Stripe Checkout with Stripe Tax, its webhook and refunds."
@@ -10,7 +10,7 @@ repository = "https://github.com/riseno/laravel-shop"
 homepage = "https://packages.atomesh.io/packages/laravel-shop"
 keywords = ["laravel", "shop", "stripe", "checkout", "ecommerce"]
 categories = ["web-programming", "database"]
-exclude = [".env", "*.sqlite*"]
+exclude = [".cargo", ".env", "*.sqlite*"]
 
 [package.metadata.docs.rs]
 # Models need a database driver to build.
@@ -38,20 +38,20 @@ organization = [
 ]
 
 [dependencies]
-laravel = { package = "laravel-rust", version = "=0.3.0", default-features = false, features = ["database"] }
+laravel = { package = "laravel-rust", version = "=0.4.0", default-features = false, features = ["database"] }
 # `PaymentGateway` is a trait object, which `async fn` in traits can't be yet.
 async-trait = "0.1"
 # The store crates the shop glues together.
-laravel-cart = { version = "0.1", features = ["inventory", "discount", "shipping"] }
-laravel-currency = "0.1"
-laravel-discount = "0.1"
-laravel-inventory = "0.1"
-laravel-orders = { version = "0.1", features = ["cart", "inventory", "discount", "shipping"] }
-laravel-shipping-calculator = "0.1"
+laravel-cart = { version = "0.2", features = ["inventory", "discount", "shipping"] }
+laravel-currency = "0.2"
+laravel-discount = "0.2"
+laravel-inventory = "0.2"
+laravel-orders = { version = "0.2", features = ["cart", "inventory", "discount", "shipping"] }
+laravel-shipping-calculator = "0.2"
 # Without the PDF renderer, which an app turns on in its own laravel-invoices dependency.
-laravel-invoices = { version = "0.1.2", default-features = false, optional = true }
-laravel-organization = { version = "0.2", optional = true }
-laravel-rewards = { version = "0.1", optional = true }
+laravel-invoices = { version = "0.2", default-features = false, optional = true }
+laravel-organization = { version = "0.3", optional = true }
+laravel-rewards = { version = "0.2", optional = true }
 # The rest are already in laravel-rust's dependency tree. `hmac` and `sha2` check Stripe's
 # webhook signatures.
 hex = { version = "0.4", optional = true }
@@ -63,7 +63,7 @@ thiserror = "2"
 tracing = "0.1"
 
 [dev-dependencies]
-laravel = { package = "laravel-rust", version = "=0.3.0", default-features = false, features = ["database-sqlite"] }
+laravel = { package = "laravel-rust", version = "=0.4.0", default-features = false, features = ["database-sqlite"] }
 # `order.expire_now()`, for the tests of a late payment.
-laravel-orders = { version = "0.1", features = ["testing"] }
+laravel-orders = { version = "0.2", features = ["testing"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

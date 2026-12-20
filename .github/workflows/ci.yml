@@ -27,7 +27,7 @@ jobs:
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo fmt --all --check
-      # laravel-rust-database 0.3.0 builds only with a driver, so every build names one. The
+      # laravel-rust-database 0.4.0 builds only with a driver, so every build names one. The
       # no-default run checks the library alone, without Stripe and the dev-dependencies, which
       # the tests assume.
       - run: cargo clippy --all-targets --features laravel/database-sqlite -- -D warnings

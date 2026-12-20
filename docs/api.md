@@ -57,13 +57,13 @@ ShopServiceProvider::new()                         // every store crate, the rou
 
   | Crate | Line | For |
   | --- | --- | --- |
-  | laravel-currency 0.1.1 | `laravel-currency = "0.1"` | `Money` |
-  | laravel-cart 0.1.0 | `laravel-cart = "0.1"` | `Cart` |
-  | laravel-orders 0.1.0 | `laravel-orders = "0.1"` | `Order` |
-  | laravel-inventory, laravel-discount, laravel-shipping-calculator 0.1.0 | `"0.1"` | their providers |
-  | laravel-organization 0.2.2 | `laravel-organization = "0.2"` | `organization` |
-  | laravel-invoices 0.1.2 | `laravel-invoices = { version = "0.1.2", default-features = false }` | `invoices`; keep its default `pdf` for PDFs |
-  | laravel-rewards 0.1.0 | `laravel-rewards = "0.1"` | `rewards` |
+  | laravel-currency 0.2.0 | `laravel-currency = "0.2"` | `Money` |
+  | laravel-cart 0.2.0 | `laravel-cart = "0.2"` | `Cart` |
+  | laravel-orders 0.2.0 | `laravel-orders = "0.2"` | `Order` |
+  | laravel-inventory, laravel-discount, laravel-shipping-calculator 0.2.0 | `"0.2"` | their providers |
+  | laravel-organization 0.3.0 | `laravel-organization = "0.3"` | `organization` |
+  | laravel-invoices 0.2.0 | `laravel-invoices = { version = "0.2", default-features = false }` | `invoices`; keep its default `pdf` for PDFs |
+  | laravel-rewards 0.2.0 | `laravel-rewards = "0.2"` | `rewards` |
 
 Booting fails with `Config`, naming the setting:
 
@@ -370,7 +370,7 @@ numbers of its own.
 
 ## Testing the crate
 
-Each test makes a database of its own. laravel-rust-database 0.3.0 builds only with a driver, so
+Each test makes a database of its own. laravel-rust-database 0.4.0 builds only with a driver, so
 every command names one.
 
 ```sh

@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.2.0
+
+Laravel Rust 0.4.0 support. 0.1 is for laravel-rust 0.3.
+
+- Built on `laravel-rust =0.4.0` and the store crates' 0.4 releases: laravel-currency, laravel-cart,
+  laravel-discount, laravel-inventory, laravel-orders, laravel-shipping-calculator and, behind their
+  features, laravel-invoices and laravel-rewards at 0.2, laravel-organization at 0.3.
+- Nothing in `src` needed a fix to build, and the public API is unchanged. The suite passes on
+  SQLite, PostgreSQL and MySQL, the cross-server race tests several times each.
+- Forced for the tests: `.cargo/config.toml` sets `RUST_MIN_STACK = "4194304"` (left out of the
+  package). On laravel-rust 0.4.0 a debug build's checkout through the store crates overflowed the
+  2 MB test thread on PostgreSQL (`each_organization_invoices_its_own_orders`), as the README says
+  apps' tests need; 0.4.0 does not fix it.
+- `shop_webhooks`' `insert_or_ignore` (the one call) needs no check: it stores a signed Stripe
+  event's id and type, or the fake gateway's own, which are far inside the columns' 191 and 64.
+
 ## 0.1.0
 
 Released on 2026-12-17, for `laravel-rust` 0.3.0. The first version: an online shop for Laravel Rust apps, with checkout through Stripe Checkout and Stripe Tax, its webhook, and refunds.

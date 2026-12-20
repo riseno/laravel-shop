@@ -1,0 +1,5 @@
+# A debug build's tests that check out through the store crates need more than the 2 MB test
+# thread (the README says so for apps): on laravel-rust 0.4.0 `each_organization_invoices_its_own_orders`
+# overflowed it on PostgreSQL.
+[env]
+RUST_MIN_STACK = "4194304"
