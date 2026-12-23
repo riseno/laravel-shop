@@ -57,13 +57,13 @@ ShopServiceProvider::new()                         // every store crate, the rou
 
   | Crate | Line | For |
   | --- | --- | --- |
-  | laravel-currency 0.2.0 | `laravel-currency = "0.2"` | `Money` |
-  | laravel-cart 0.2.0 | `laravel-cart = "0.2"` | `Cart` |
-  | laravel-orders 0.2.0 | `laravel-orders = "0.2"` | `Order` |
-  | laravel-inventory, laravel-discount, laravel-shipping-calculator 0.2.0 | `"0.2"` | their providers |
-  | laravel-organization 0.3.0 | `laravel-organization = "0.3"` | `organization` |
-  | laravel-invoices 0.2.0 | `laravel-invoices = { version = "0.2", default-features = false }` | `invoices`; keep its default `pdf` for PDFs |
-  | laravel-rewards 0.2.0 | `laravel-rewards = "0.2"` | `rewards` |
+  | laravel-currency 0.3.0 | `laravel-currency = "0.3"` | `Money` |
+  | laravel-cart 0.3.0 | `laravel-cart = "0.3"` | `Cart` |
+  | laravel-orders 0.3.0 | `laravel-orders = "0.3"` | `Order` |
+  | laravel-inventory, laravel-discount, laravel-shipping-calculator 0.3.0 | `"0.3"` | their providers |
+  | laravel-organization 0.5.0 | `laravel-organization = "0.5"` | `organization` |
+  | laravel-invoices 0.3.0 | `laravel-invoices = { version = "0.3", default-features = false }` | `invoices`; keep its default `pdf` for PDFs |
+  | laravel-rewards 0.4.0 | `laravel-rewards = "0.4"` | `rewards` |
 
 Booting fails with `Config`, naming the setting:
 

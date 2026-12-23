@@ -9,10 +9,10 @@ Stripe and are recorded on the order.
 ## At a glance
 
 ```toml
-laravel-shop = "0.2"       # features: stripe (default), invoices, rewards, organization
-laravel-cart = "0.2"       # and the store crates the app names itself
-laravel-orders = "0.2"
-laravel-currency = "0.2"
+laravel-shop = "0.3"       # features: stripe (default), invoices, rewards, organization
+laravel-cart = "0.3"       # and the store crates the app names itself
+laravel-orders = "0.3"
+laravel-currency = "0.3"
 ```
 
 ```rust,no_run
@@ -60,20 +60,20 @@ Every type, method, error, setting and table is in the [reference](docs/api.md).
 
 ```toml
 [dependencies]
-laravel-shop = { version = "0.2", features = ["invoices", "rewards"] }   # or none of them
-laravel-cart = "0.2"       # Cart::current()
-laravel-orders = "0.2"     # Order and its events
-laravel-currency = "0.2"   # Money
+laravel-shop = { version = "0.3", features = ["invoices", "rewards"] }   # or none of them
+laravel-cart = "0.3"       # Cart::current()
+laravel-orders = "0.3"     # Order and its events
+laravel-currency = "0.3"   # Money
 # The crate of each provider you hand over, or of a feature you turn on
-laravel-inventory = "0.2"
-laravel-discount = "0.2"
-laravel-shipping-calculator = "0.2"
-laravel-invoices = { version = "0.2", default-features = false }   # leave the defaults for PDFs
-laravel-rewards = "0.2"
-laravel-organization = "0.3"
+laravel-inventory = "0.3"
+laravel-discount = "0.3"
+laravel-shipping-calculator = "0.3"
+laravel-invoices = { version = "0.3", default-features = false }   # leave the defaults for PDFs
+laravel-rewards = "0.4"
+laravel-organization = "0.5"
 ```
 
-laravel-shop 0.2 is for laravel-rust 0.4, like every store crate it names at 0.2 (organization at 0.3); 0.1 is for laravel-rust 0.3.
+laravel-shop 0.3 is for laravel-rust 0.5, like every store crate it names (cart, currency, discount, inventory, orders, shipping-calculator and invoices at 0.3, rewards at 0.4, organization at 0.5). 0.2 is for laravel-rust 0.4 and 0.1 for 0.3.
 
 The shop turns on the store crates' features it needs (laravel-cart's and laravel-orders'
 `inventory`, `discount` and `shipping`, and each one's `organization` with that feature), so add

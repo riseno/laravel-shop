@@ -13,6 +13,18 @@ use laravel_orders::{OrderPaid, OrderRefunded};
 use laravel_rewards::{EntryKind, LedgerEntry};
 use laravel_shop::prelude::*;
 
+/// Every organization's ledger entries: rewards 0.4's `LedgerEntry` is scoped to the current
+/// organization, and these tests read from outside one.
+fn ledger() -> laravel::db::Builder<LedgerEntry> {
+    #[cfg(feature = "organization")]
+    {
+        use laravel_organization::prelude::*;
+        LedgerEntry::without_organization_scope()
+    }
+    #[cfg(not(feature = "organization"))]
+    LedgerEntry::query()
+}
+
 /// An order of three mugs, a teapot and shipping, 49.49 before its tax: 10.83 back is 10.00 of it
 /// with its share of the tax.
 fn tea_set(customer: i64) -> NewOrder {
@@ -46,7 +58,7 @@ async fn earns_a_fixed_rule_once_and_takes_it_back_when_the_order_is_refunded() 
         delivered().await?;
         delivered_again().await?;
         assert_eq!(points(ada).await?, 0);
-        assert_eq!(LedgerEntry::query().count().await?, 2);
+        assert_eq!(ledger().count().await?, 2);
         Ok(())
     })
     .await
@@ -97,7 +109,7 @@ async fn earns_on_what_is_left_when_a_refund_is_heard_first() {
         laravel::event::dispatch(heard_first).await?;
 
         assert_eq!(points(ada).await?, 39, "the refund the earn left out");
-        let earned: Vec<LedgerEntry> = LedgerEntry::query().get().await?;
+        let earned: Vec<LedgerEntry> = ledger().get().await?;
         assert_eq!(earned.len(), 1);
         assert_eq!(
             earned[0].metadata["refunds"],
@@ -124,9 +136,7 @@ async fn gives_back_a_failed_refunds_points_once() {
             })
             .await
             .unwrap();
-        let earned = shop
-            .on(0, async || LedgerEntry::query().first().await)
-            .await;
+        let earned = shop.on(0, async || ledger().first().await).await;
         let earned = earned.unwrap().expect("the order's points").points;
 
         failed(&shop, &refund).await;
@@ -182,7 +192,7 @@ async fn earns_nothing_for_a_guest() {
             .line(NewLine::new("Mug", usd("8.50")));
         paid(&shop.apps[0], order, "0.70").await;
         delivered().await?;
-        assert_eq!(LedgerEntry::query().count().await?, 0);
+        assert_eq!(ledger().count().await?, 0);
         Ok(())
     })
     .await
@@ -247,7 +257,7 @@ async fn earns_takes_back_and_invoices_once_across_servers() {
             49 + 40,
             "the second order earns on what it kept"
         );
-        let earned = LedgerEntry::query().filter(LedgerEntry::kind.eq(EntryKind::Earned));
+        let earned = ledger().filter(LedgerEntry::kind.eq(EntryKind::Earned));
         assert_eq!(earned.count().await?, 2);
         #[cfg(feature = "invoices")]
         {
@@ -266,7 +276,7 @@ async fn earns_takes_back_and_invoices_once_across_servers() {
     shop.on(2, async || -> laravel::Result<()> {
         delivered_again().await?;
         assert_eq!(points(ada).await?, 49);
-        assert_eq!(LedgerEntry::query().count().await?, 3);
+        assert_eq!(ledger().count().await?, 3);
         #[cfg(feature = "invoices")]
         {
             let invoice = laravel_invoices::Invoice::of_source("shop_orders", refunding.id).await?;

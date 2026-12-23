@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.3.0
+
+Laravel Rust 0.5.0 support. 0.2 is for laravel-rust 0.4.
+
+- Built on `laravel-rust =0.5.0` and the store crates' 0.5 releases: laravel-currency, laravel-cart,
+  laravel-discount, laravel-inventory, laravel-orders, laravel-shipping-calculator and, behind their
+  features, laravel-invoices at 0.3, laravel-rewards at 0.4 and laravel-organization at 0.5.
+- Nothing in `src` needed a fix to build, and the public API is unchanged.
+- Forced for the tests: laravel-rewards 0.3 scoped `LedgerEntry` to the current organization, so
+  `tests/rewards.rs` reads it with `without_organization_scope()` under the `organization` feature.
+- Kept: `.cargo/config.toml`'s `RUST_MIN_STACK = "4194304"` and the README's note for apps. The
+  overflow came from `transaction_with_attempts` bodies through the store crates, which 0.5.0 does
+  not change, and it was seen on PostgreSQL only.
+- Laravel 0.5 runs a write outside a transaction again after a dropped connection. The shop's are
+  safe to repeat: `shop_webhooks`' `insert_or_ignore` stores an event once by its id, and an event
+  stored but not handled is picked up by `shop:sweep` after its lease; the outbox record is written
+  in the caller's transaction; the other updates set fixed values. The claims of a webhook, a
+  refund and an outbox row (`locked_until`, `attempts + 1`) are the exception: a repeated claim
+  finds the row leased and skips it, so after a drop the row is tried when its lease ends, and its
+  `attempts` can count one more than the tries made.
+
 ## 0.2.0
 
 Laravel Rust 0.4.0 support. 0.1 is for laravel-rust 0.3.
