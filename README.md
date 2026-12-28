@@ -9,10 +9,10 @@ Stripe and are recorded on the order.
 ## At a glance
 
 ```toml
-laravel-shop = "0.3"       # features: stripe (default), invoices, rewards, organization
-laravel-cart = "0.3"       # and the store crates the app names itself
-laravel-orders = "0.3"
-laravel-currency = "0.3"
+laravel-shop = "0.4"       # features: stripe (default), invoices, rewards, organization
+laravel-cart = "0.4"       # and the store crates the app names itself
+laravel-orders = "0.4"
+laravel-currency = "0.4"
 ```
 
 ```rust,no_run
@@ -60,20 +60,20 @@ Every type, method, error, setting and table is in the [reference](docs/api.md).
 
 ```toml
 [dependencies]
-laravel-shop = { version = "0.3", features = ["invoices", "rewards"] }   # or none of them
-laravel-cart = "0.3"       # Cart::current()
-laravel-orders = "0.3"     # Order and its events
-laravel-currency = "0.3"   # Money
+laravel-shop = { version = "0.4", features = ["invoices", "rewards"] }   # or none of them
+laravel-cart = "0.4"       # Cart::current()
+laravel-orders = "0.4"     # Order and its events
+laravel-currency = "0.4"   # Money
 # The crate of each provider you hand over, or of a feature you turn on
-laravel-inventory = "0.3"
-laravel-discount = "0.3"
-laravel-shipping-calculator = "0.3"
-laravel-invoices = { version = "0.3", default-features = false }   # leave the defaults for PDFs
-laravel-rewards = "0.4"
-laravel-organization = "0.5"
+laravel-inventory = "0.4"
+laravel-discount = "0.4"
+laravel-shipping-calculator = "0.4"
+laravel-invoices = { version = "0.4", default-features = false }   # leave the defaults for PDFs
+laravel-rewards = "0.5"
+laravel-organization = "0.6"
 ```
 
-laravel-shop 0.3 is for laravel-rust 0.5, like every store crate it names (cart, currency, discount, inventory, orders, shipping-calculator and invoices at 0.3, rewards at 0.4, organization at 0.5). 0.2 is for laravel-rust 0.4 and 0.1 for 0.3.
+laravel-shop 0.4 is for laravel-rust 0.7, like every store crate it names (cart, currency, discount, inventory, orders, shipping-calculator and invoices at 0.4, rewards at 0.5, organization at 0.6). 0.3 is for laravel-rust 0.5, 0.2 for 0.4 and 0.1 for 0.3.
 
 The shop turns on the store crates' features it needs (laravel-cart's and laravel-orders'
 `inventory`, `discount` and `shipping`, and each one's `organization` with that feature), so add

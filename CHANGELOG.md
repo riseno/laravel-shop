@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.4.0
+
+Laravel Rust 0.7.0 support. For laravel-rust 0.5, stay on 0.3.
+
+- Built on `laravel-rust =0.7.0` and the store crates' 0.7 releases: laravel-currency, laravel-cart,
+  laravel-discount, laravel-inventory, laravel-orders, laravel-shipping-calculator and, behind their
+  features, laravel-invoices at 0.4, laravel-rewards at 0.5 and laravel-organization at 0.6.
+- Nothing needed a fix to build; the public API is unchanged, and there is no migration. Laravel
+  Rust 0.6 and 0.7 have changes of their own for an app: see its upgrade guide.
+- Kept: `.cargo/config.toml`'s `RUST_MIN_STACK = "4194304"` and the README's note for apps, as
+  0.7.0 does not change the transaction code the overflow came from.
+
 ## 0.3.0
 
 Laravel Rust 0.5.0 support. 0.2 is for laravel-rust 0.4.
